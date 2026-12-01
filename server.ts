@@ -87,7 +87,7 @@ app.post("/api/ai/electricity-price", async (req, res) => {
 Dựa trên Quyết định số 2892/QĐ-BCT ngày 31/10/2026 (hiệu lực từ 01/11/2026) với giá bán lẻ điện bình quân 2.159,9037 đ/kWh (chưa VAT):
 - Sinh hoạt 5 bậc mới (chưa VAT): Bậc 1 (0-100): 1.901; Bậc 2 (101-200): 2.289; Bậc 3 (201-400): 2.894; Bậc 4 (401-700): 3.456; Bậc 5 (>700): 3.844 đ/kWh.
 - Sản xuất (chưa VAT): Trung áp 1-35kV (BT 1.814 / CĐ 3.348 / TĐ 1.166); Hạ áp <1kV (BT 1.966 / CĐ 3.586 / TĐ 1.274).
-- Kinh doanh (chưa VAT): 6-22kV (BT 3.108 / CĐ 5.202 / TĐ 1.829); Hạ áp <6kV (BT 3.152 / CĐ 5.422 / TĐ 1.918).
+- Kinh doanh (chưa VAT, 3 nhóm theo QĐ 2892): Lưu trú du lịch — trên 1kV (BT 1.814 / CĐ 3.348 / TĐ 1.166), hạ áp (BT 1.966 / CĐ 3.586 / TĐ 1.274); Sạc xe điện — trên 1kV (BT 2.549 / CĐ 3.758 / TĐ 1.534), hạ áp (BT 2.700 / CĐ 4.212 / TĐ 1.620); Kinh doanh khác — trên 1kV (BT 2.829 / CĐ 4.924 / TĐ 1.577), hạ áp (BT 3.089 / CĐ 5.313 / TĐ 1.880).
 - Hành chính sự nghiệp (chưa VAT): Bệnh viện/Trường học <=1kV: 2.030; Cơ quan HCSN <=1kV: 2.181.
 
 Khách hàng đang chọn nhóm: "${customerGroup}" và thuế VAT: ${vatPercent}%.
@@ -117,6 +117,11 @@ Hãy đề xuất 1 đơn giá điện tính toán hợp lý nhất (đã cộng
       explanation?: string;
     };
     const suggestedPrice = Math.round(Number(parsed.suggestedPrice) || 0);
+    // M14 (sửa 01/12/2026): chỉ chấp nhận giá trong khoảng hợp lý 1.000–6.000 đ/kWh
+    // (đã gồm VAT); ngoài khoảng thì trả 502 để client giữ nguyên giá hiện tại.
+    if (!Number.isFinite(suggestedPrice) || suggestedPrice < 1000 || suggestedPrice > 6000) {
+      return res.status(502).json({ error: 'AI đề xuất giá ngoài khoảng hợp lý (1.000–6.000 đ/kWh).' });
+    }
     const explanation =
       parsed.explanation ||
       `Đề xuất theo QĐ 2892/QĐ-BCT (VAT ${vatPercent}%) cho nhóm ${customerGroup}.`;

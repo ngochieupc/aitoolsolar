@@ -10,6 +10,7 @@ export interface TouTariffRow2026 {
   normal: number;
   peak: number;
   offPeak: number;
+  groupLabel?: string; // Nhóm khách hàng (bảng Kinh doanh QĐ 2892: 3 nhóm × 2 cấp điện áp)
 }
 
 export interface AdminTariffRow2026 {
@@ -54,10 +55,15 @@ export const PRODUCTION_TARIFFS_2026: TouTariffRow2026[] = [
 ];
 
 // Biểu giá bán lẻ điện cho Kinh doanh, dịch vụ theo QĐ 2892/QĐ-BCT (chưa gồm VAT)
+// QĐ 2892 chia nhóm Kinh doanh thành 3 nhóm khách hàng × 2 cấp điện áp
+// (sửa 01/12/2026 — S5: biểu cũ 3 cấp điện áp gắn nhãn QĐ 2892 là sai)
 export const BUSINESS_TARIFFS_2026: TouTariffRow2026[] = [
-  { voltageLabel: 'Từ 22 kV trở lên', normal: 2887, peak: 5025, offPeak: 1609 },
-  { voltageLabel: 'Từ 6 kV đến dưới 22 kV', normal: 3108, peak: 5202, offPeak: 1829 },
-  { voltageLabel: 'Hạ áp (Dưới 6 kV)', normal: 3152, peak: 5422, offPeak: 1918 },
+  { groupLabel: 'Lưu trú du lịch', voltageLabel: 'Trên 1 kV', normal: 1814, peak: 3348, offPeak: 1166 },
+  { groupLabel: 'Lưu trú du lịch', voltageLabel: 'Hạ áp (≤ 1 kV)', normal: 1966, peak: 3586, offPeak: 1274 },
+  { groupLabel: 'Sạc xe điện', voltageLabel: 'Trên 1 kV', normal: 2549, peak: 3758, offPeak: 1534 },
+  { groupLabel: 'Sạc xe điện', voltageLabel: 'Hạ áp (≤ 1 kV)', normal: 2700, peak: 4212, offPeak: 1620 },
+  { groupLabel: 'Kinh doanh khác', voltageLabel: 'Trên 1 kV', normal: 2829, peak: 4924, offPeak: 1577 },
+  { groupLabel: 'Kinh doanh khác', voltageLabel: 'Hạ áp (≤ 1 kV)', normal: 3089, peak: 5313, offPeak: 1880 },
 ];
 
 // Biểu giá bán lẻ điện cho Hành chính sự nghiệp theo QĐ 2892/QĐ-BCT (chưa gồm VAT)
@@ -68,7 +74,10 @@ export const ADMIN_TARIFFS_2026: AdminTariffRow2026[] = [
   { groupLabel: 'Chiếu sáng CC & Cơ quan HCSN', voltageLabel: 'Hạ áp (≤ 1 kV)', basePrice: 2181 },
 ];
 
-export const DEFAULT_SURPLUS_BUYBACK_PRICE = 844.8; // VNĐ/kWh (chưa VAT, giá thị trường bình quân năm liền kề)
+export const DEFAULT_SURPLUS_BUYBACK_PRICE = 844.8;
+// M34 (sửa 01/12/2026): nguồn gốc giá bán điện dư áp mái — giá thị trường bình quân
+// năm 2025 do NSMO công bố; khung giá QĐ 2946 chỉ áp cho điện mặt trời mặt đất.
+export const SURPLUS_PRICE_SOURCE = 'CV 205/NSMO-TTĐ ngày 16/01/2026 — giá thị trường bình quân năm 2025'; // VNĐ/kWh (chưa VAT, giá thị trường bình quân năm liền kề)
 
 export const SURPLUS_POLICY_PRESETS: SurplusPolicyPreset[] = [
   {
@@ -87,8 +96,8 @@ export const SURPLUS_POLICY_PRESETS: SurplusPolicyPreset[] = [
   },
   {
     id: 'nd243_agree',
-    label: 'Thỏa thuận vượt 50% đến 31/12/2030 (Không giới hạn)',
-    shortLabel: 'Thỏa thuận >50% (đến 2030)',
+    label: 'Thỏa thuận >50% (tùy khả năng tiếp nhận của lưới, đến 31/12/2030)',
+    shortLabel: 'Thỏa thuận >50%',
     maxExportPercent: 100,
     description: 'Áp dụng khi lưới khu vực còn khả năng tiếp nhận và hai bên thỏa thuận tỷ lệ bán dư cao hơn 50% đến hết 2030.',
   },

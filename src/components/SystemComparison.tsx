@@ -4,7 +4,9 @@ import { ChartData, ChartOptions } from 'chart.js';
 import {
   GitCompareArrows, Copy, Zap, Layout, Settings, TrendingUp, Award, ArrowRight
 } from 'lucide-react';
-import { PIN_DB, INV_DB, Province } from '../data/solarData';
+import { PIN_DB, INV_DB, calcClippingLossFactor, Province } from '../data/solarData';
+import { SURPLUS_POLICY_PRESETS, SurplusPolicyId } from '../data/evn2026';
+import { calculateIRR } from '../lib/finance';
 
 export interface SystemConfigSpec {
   label: string;
@@ -34,6 +36,9 @@ interface SystemComparisonProps {
   roofUsage: number;
   degradation: number;
   priceIncrease: number;
+  selfConsumptionRate: number;
+  surplusPolicy: SurplusPolicyId;
+  surplusSellPrice: number;
   currentMainConfig: SystemConfigSpec;
 }
 
@@ -71,6 +76,9 @@ export default function SystemComparison({
   roofUsage,
   degradation,
   priceIncrease,
+  selfConsumptionRate,
+  surplusPolicy,
+  surplusSellPrice,
   currentMainConfig,
 }: SystemComparisonProps) {
   const defaultPanelA = PIN_DB.jinko[0];
@@ -114,35 +122,49 @@ export default function SystemComparison({
   });
 
   const calculateMetrics = (cfg: SystemConfigSpec) => {
-    const tempLoss = (Math.abs(cfg.panelTc) * (tempAvg - 25)) / 100;
-    const prEff =
-      pr *
-      (1 - lossCable / 100) *
-      (1 - lossDust / 100) *
-      (cfg.invEff / 100) *
-      (1 - tempLoss);
+    // S1/S2 (sửa 01/12/2026): PR đã gồm mọi suy hao nên không nhân thêm;
+    // trừ tổn thất clipping theo mô hình đường cong nắng hình sin (xem data/solarData.ts).
+    const prEff = pr;
 
     const csLapDat = (cfg.panelQty * cfg.panelWp) / 1000;
     const csDinh = csLapDat * prEff;
-    const slNgay = csDinh * sunHours;
+    const clipLossFactor = calcClippingLossFactor(csDinh, cfg.invKw * cfg.invQty);
+    const slNgay = csDinh * sunHours * (1 - clipLossFactor);
     const slNam = slNgay * 365;
     const specificYield = csLapDat > 0 ? Math.round(slNam / csLapDat) : 0;
     const totalInvKw = cfg.invKw * cfg.invQty;
     const dcAcRatio = csLapDat > 0 && totalInvKw > 0 ? csLapDat / totalInvKw : 0;
     const roofAreaNeeded =
       roofUsage > 0 ? (cfg.panelQty * cfg.panelArea) / (roofUsage / 100) : cfg.panelQty * cfg.panelArea;
-    const tienNam1 = slNam * elecPrice;
+    // M2 (sửa 01/12/2026): tính tiền tiết kiệm năm 1 bằng đúng công thức pha trộn của
+    // máy tính chính (tự dùng × giá lẻ + bán dư × giá bán dư, trần bán dư theo tháng),
+    // không giả định 100% sản lượng đều bán được giá lẻ như trước.
+    const selfUsedKwh = slNam * (selfConsumptionRate / 100);
+    const policyPreset = SURPLUS_POLICY_PRESETS.find(p => p.id === surplusPolicy) || SURPLUS_POLICY_PRESETS[0];
+    let exportedKwh = 0;
+    for (let m = 0; m < 12; m++) {
+      const prodM = slNam * province.monthly[m];
+      const selfM = selfUsedKwh * province.monthly[m];
+      const surplusM = Math.max(0, prodM - selfM);
+      exportedKwh += Math.min(surplusM, prodM * (policyPreset.maxExportPercent / 100));
+    }
+    const tienNam1 = selfUsedKwh * elecPrice + exportedKwh * Math.max(0, surplusSellPrice);
     const totalInvestment = cfg.investmentMillions * 1e6;
     const costPerKwp = csLapDat > 0 ? cfg.investmentMillions / csLapDat : 0;
 
     let total25 = 0;
-    let tn = tienNam1;
-    let gp = 1;
+    // M5 (mở rộng từ App.tsx): tách phần tự dùng (áp tăng giá) và phần bán dư
+    // (hệ số tăng 0%/năm); cả hai đều suy giảm theo degradation.
+    let tnSelf = selfUsedKwh * elecPrice;
+    let tnExport = exportedKwh * Math.max(0, surplusSellPrice);
+    let gpSelf = 1;
     const cumulativeProfitSeries: number[] = [-totalInvestment / 1e6];
-    let exactPaybackYear: number | null = totalInvestment <= 0 ? 0 : null;
+    // S15: dòng tiền ròng từng năm để tính IRR thật (năm 0 = -vốn đầu tư).
+    const yearlyNetCashFlow: number[] = [-totalInvestment];
+    let exactPaybackYear: number | null = null; // S16: chưa hoàn vốn trong 25 năm -> null, không dùng 0
 
     for (let i = 1; i <= 25; i++) {
-      const annualSavings = tn * gp;
+      const annualSavings = tnSelf * gpSelf + tnExport;
       const prevCumProfit = total25 - totalInvestment;
       total25 += annualSavings;
       const currentCumProfit = total25 - totalInvestment;
@@ -152,13 +174,16 @@ export default function SystemComparison({
       }
 
       cumulativeProfitSeries.push(Number((currentCumProfit / 1e6).toFixed(2)));
-      gp *= 1 + priceIncrease / 100;
-      tn *= 1 - degradation / 100;
+      yearlyNetCashFlow.push(annualSavings);
+      gpSelf *= 1 + priceIncrease / 100;
+      tnSelf *= 1 - degradation / 100;
+      tnExport *= 1 - degradation / 100;
     }
 
-    const simplePayback = tienNam1 > 0 ? totalInvestment / tienNam1 : 0;
     const netProfit25 = total25 - totalInvestment;
-    const irr = totalInvestment > 0 ? (netProfit25 / totalInvestment / 25) * 100 : 0;
+    // S15: IRR thật bằng phương pháp chia đôi trên NPV của dòng tiền ròng từng năm
+    // (năm 0 = -vốn đầu tư, năm 1-25 = tiền tiết kiệm ròng); không giải được -> null.
+    const irr = calculateIRR(yearlyNetCashFlow);
 
     return {
       prEffPercent: prEff * 100,
@@ -167,11 +192,11 @@ export default function SystemComparison({
       slNam,
       specificYield,
       dcAcRatio,
+      clipLossFactor,
       roofAreaNeeded,
       tienNam1,
       totalInvestment,
       costPerKwp,
-      simplePayback,
       exactPaybackYear,
       netProfit25,
       irr,
@@ -181,12 +206,12 @@ export default function SystemComparison({
 
   const metricsA = useMemo(
     () => calculateMetrics(configA),
-    [configA, province, sunHours, elecPrice, pr, lossCable, lossDust, tempAvg, roofUsage, degradation, priceIncrease]
+    [configA, province, sunHours, elecPrice, pr, lossCable, lossDust, tempAvg, roofUsage, degradation, priceIncrease, selfConsumptionRate, surplusPolicy, surplusSellPrice]
   );
 
   const metricsB = useMemo(
     () => calculateMetrics(configB),
-    [configB, province, sunHours, elecPrice, pr, lossCable, lossDust, tempAvg, roofUsage, degradation, priceIncrease]
+    [configB, province, sunHours, elecPrice, pr, lossCable, lossDust, tempAvg, roofUsage, degradation, priceIncrease, selfConsumptionRate, surplusPolicy, surplusSellPrice]
   );
 
   const updatePanelBrand = (
@@ -592,9 +617,10 @@ export default function SystemComparison({
 
   const diffYield = metricsB.specificYield - metricsA.specificYield;
   const diffSlNam = metricsB.slNam - metricsA.slNam;
-  const paybackA = metricsA.exactPaybackYear ?? metricsA.simplePayback;
-  const paybackB = metricsB.exactPaybackYear ?? metricsB.simplePayback;
-  const diffPayback = paybackB - paybackA;
+  // S16: không fallback sang hoàn vốn đơn giản — chưa hoàn vốn trong 25 năm thì null.
+  const paybackA: number | null = metricsA.exactPaybackYear;
+  const paybackB: number | null = metricsB.exactPaybackYear;
+  const diffPayback: number | null = paybackA !== null && paybackB !== null ? paybackB - paybackA : null;
   const diffNet25 = metricsB.netProfit25 - metricsA.netProfit25;
 
   return (
@@ -637,8 +663,8 @@ export default function SystemComparison({
                 <Zap size={12} className="text-emerald-600" /> Hiệu suất riêng (Specific Yield)
               </div>
               <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-bold text-emerald-700">A: {metricsA.specificYield.toLocaleString()}</span>
-                <span className="text-xs font-bold text-blue-700">B: {metricsB.specificYield.toLocaleString()}</span>
+                <span className="text-xs font-bold text-emerald-700">A: {metricsA.specificYield.toLocaleString('vi-VN')}</span>
+                <span className="text-xs font-bold text-blue-700">B: {metricsB.specificYield.toLocaleString('vi-VN')}</span>
               </div>
               <div className={`text-[11px] font-black mt-1.5 ${diffYield >= 0 ? 'text-blue-600' : 'text-emerald-600'}`}>
                 {diffYield === 0
@@ -654,12 +680,12 @@ export default function SystemComparison({
                 <TrendingUp size={12} className="text-blue-600" /> Sản lượng điện năm 1
               </div>
               <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-bold text-emerald-700">A: {Math.round(metricsA.slNam).toLocaleString()} kWh</span>
-                <span className="text-xs font-bold text-blue-700">B: {Math.round(metricsB.slNam).toLocaleString()} kWh</span>
+                <span className="text-xs font-bold text-emerald-700">A: {Math.round(metricsA.slNam).toLocaleString('vi-VN')} kWh</span>
+                <span className="text-xs font-bold text-blue-700">B: {Math.round(metricsB.slNam).toLocaleString('vi-VN')} kWh</span>
               </div>
               <div className={`text-[11px] font-black mt-1.5 ${diffSlNam >= 0 ? 'text-blue-600' : 'text-emerald-600'}`}>
                 {diffSlNam >= 0 ? '+' : ''}
-                {Math.round(diffSlNam).toLocaleString()} kWh/năm ({metricsA.slNam > 0 ? `${((diffSlNam / metricsA.slNam) * 100).toFixed(1)}%` : '0%'})
+                {Math.round(diffSlNam).toLocaleString('vi-VN')} kWh/năm ({metricsA.slNam > 0 ? `${((diffSlNam / metricsA.slNam) * 100).toFixed(1)}%` : '0%'})
               </div>
             </div>
 
@@ -668,11 +694,13 @@ export default function SystemComparison({
                 <Award size={12} className="text-amber-500" /> Hoàn vốn thực tế
               </div>
               <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-bold text-emerald-700">A: {paybackA.toFixed(1)} năm</span>
-                <span className="text-xs font-bold text-blue-700">B: {paybackB.toFixed(1)} năm</span>
+                <span className="text-xs font-bold text-emerald-700">A: {paybackA !== null ? `${paybackA.toFixed(1)} năm` : '> 25 năm'}</span>
+                <span className="text-xs font-bold text-blue-700">B: {paybackB !== null ? `${paybackB.toFixed(1)} năm` : '> 25 năm'}</span>
               </div>
-              <div className={`text-[11px] font-black mt-1.5 ${diffPayback <= 0 ? 'text-blue-600' : 'text-emerald-600'}`}>
-                {Math.abs(diffPayback) < 0.05
+              <div className={`text-[11px] font-black mt-1.5 ${diffPayback !== null && diffPayback <= 0 ? 'text-blue-600' : 'text-emerald-600'}`}>
+                {diffPayback === null
+                  ? 'Chưa hoàn vốn trong 25 năm (một hoặc cả hai cấu hình)'
+                  : Math.abs(diffPayback) < 0.05
                   ? 'Thời gian hoàn vốn tương đương'
                   : diffPayback < 0
                   ? `B hoàn vốn nhanh hơn ${Math.abs(diffPayback).toFixed(1)} năm`
@@ -685,13 +713,13 @@ export default function SystemComparison({
                 <Award size={12} className="text-emerald-600" /> Lợi nhuận ròng 25 năm
               </div>
               <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs font-bold text-emerald-700">A: {Math.round(metricsA.netProfit25 / 1e6).toLocaleString()} tr</span>
-                <span className="text-xs font-bold text-blue-700">B: {Math.round(metricsB.netProfit25 / 1e6).toLocaleString()} tr</span>
+                <span className="text-xs font-bold text-emerald-700">A: {Math.round(metricsA.netProfit25 / 1e6).toLocaleString('vi-VN')} tr</span>
+                <span className="text-xs font-bold text-blue-700">B: {Math.round(metricsB.netProfit25 / 1e6).toLocaleString('vi-VN')} tr</span>
               </div>
               <div className={`text-[11px] font-black mt-1.5 ${diffNet25 >= 0 ? 'text-blue-600' : 'text-emerald-600'}`}>
                 {diffNet25 >= 0
-                  ? `B lời hơn +${Math.round(diffNet25 / 1e6).toLocaleString()} triệu đ`
-                  : `A lời hơn +${Math.round(Math.abs(diffNet25) / 1e6).toLocaleString()} triệu đ`}
+                  ? `B lời hơn +${Math.round(diffNet25 / 1e6).toLocaleString('vi-VN')} triệu đ`
+                  : `A lời hơn +${Math.round(Math.abs(diffNet25) / 1e6).toLocaleString('vi-VN')} triệu đ`}
               </div>
             </div>
           </div>
@@ -750,6 +778,15 @@ export default function SystemComparison({
                       </td>
                     </tr>
                     <tr>
+                      <td className="py-2 px-3 text-slate-600">Tổn thất clipping (inverter quá tải)</td>
+                      <td className={`py-2 px-3 text-right font-semibold ${metricsA.clipLossFactor > 0 ? 'text-red-600' : ''}`}>{(metricsA.clipLossFactor * 100).toFixed(1)}%</td>
+                      <td className={`py-2 px-3 text-right font-semibold ${metricsB.clipLossFactor > 0 ? 'text-red-600' : ''}`}>{(metricsB.clipLossFactor * 100).toFixed(1)}%</td>
+                      <td className="py-2 px-3 text-right text-slate-500">
+                        {((metricsB.clipLossFactor - metricsA.clipLossFactor) * 100) >= 0 ? '+' : ''}
+                        {((metricsB.clipLossFactor - metricsA.clipLossFactor) * 100).toFixed(1)}%
+                      </td>
+                    </tr>
+                    <tr>
                       <td className="py-2 px-3 text-slate-600">Diện tích mái ước tính</td>
                       <td className="py-2 px-3 text-right">{metricsA.roofAreaNeeded.toFixed(1)} m²</td>
                       <td className="py-2 px-3 text-right">{metricsB.roofAreaNeeded.toFixed(1)} m²</td>
@@ -760,11 +797,11 @@ export default function SystemComparison({
                     </tr>
                     <tr>
                       <td className="py-2 px-3 text-slate-600">Sản lượng năm đầu</td>
-                      <td className="py-2 px-3 text-right font-bold">{Math.round(metricsA.slNam).toLocaleString()} kWh</td>
-                      <td className="py-2 px-3 text-right font-bold">{Math.round(metricsB.slNam).toLocaleString()} kWh</td>
+                      <td className="py-2 px-3 text-right font-bold">{Math.round(metricsA.slNam).toLocaleString('vi-VN')} kWh</td>
+                      <td className="py-2 px-3 text-right font-bold">{Math.round(metricsB.slNam).toLocaleString('vi-VN')} kWh</td>
                       <td className={`py-2 px-3 text-right font-bold ${diffSlNam >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
                         {diffSlNam >= 0 ? '+' : ''}
-                        {Math.round(diffSlNam).toLocaleString()} kWh
+                        {Math.round(diffSlNam).toLocaleString('vi-VN')} kWh
                       </td>
                     </tr>
                     <tr>
@@ -787,29 +824,27 @@ export default function SystemComparison({
                     </tr>
                     <tr className="bg-amber-50/40">
                       <td className="py-2 px-3 font-bold text-slate-800">Hoàn vốn thực tế</td>
-                      <td className="py-2 px-3 text-right font-black text-emerald-700">{paybackA.toFixed(1)} năm</td>
-                      <td className="py-2 px-3 text-right font-black text-blue-700">{paybackB.toFixed(1)} năm</td>
-                      <td className={`py-2 px-3 text-right font-black ${diffPayback <= 0 ? 'text-emerald-600' : 'text-amber-700'}`}>
-                        {diffPayback >= 0 ? '+' : ''}
-                        {diffPayback.toFixed(1)} năm
+                      <td className="py-2 px-3 text-right font-black text-emerald-700">{paybackA !== null ? `${paybackA.toFixed(1)} năm` : '> 25 năm'}</td>
+                      <td className="py-2 px-3 text-right font-black text-blue-700">{paybackB !== null ? `${paybackB.toFixed(1)} năm` : '> 25 năm'}</td>
+                      <td className={`py-2 px-3 text-right font-black ${diffPayback !== null && diffPayback <= 0 ? 'text-emerald-600' : 'text-amber-700'}`}>
+                        {diffPayback === null ? '—' : (<>{diffPayback >= 0 ? '+' : ''}{diffPayback.toFixed(1)} năm</>)}
                       </td>
                     </tr>
                     <tr className="bg-emerald-50/40">
                       <td className="py-2 px-3 font-bold text-slate-800">Lợi nhuận ròng 25 năm</td>
-                      <td className="py-2 px-3 text-right font-black text-emerald-700">{Math.round(metricsA.netProfit25 / 1e6).toLocaleString()} tr</td>
-                      <td className="py-2 px-3 text-right font-black text-blue-700">{Math.round(metricsB.netProfit25 / 1e6).toLocaleString()} tr</td>
+                      <td className="py-2 px-3 text-right font-black text-emerald-700">{Math.round(metricsA.netProfit25 / 1e6).toLocaleString('vi-VN')} tr</td>
+                      <td className="py-2 px-3 text-right font-black text-blue-700">{Math.round(metricsB.netProfit25 / 1e6).toLocaleString('vi-VN')} tr</td>
                       <td className={`py-2 px-3 text-right font-black ${diffNet25 >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
                         {diffNet25 >= 0 ? '+' : ''}
-                        {Math.round(diffNet25 / 1e6).toLocaleString()} tr
+                        {Math.round(diffNet25 / 1e6).toLocaleString('vi-VN')} tr
                       </td>
                     </tr>
                     <tr>
                       <td className="py-2 px-3 text-slate-600">IRR dự kiến</td>
-                      <td className="py-2 px-3 text-right font-bold">{metricsA.irr.toFixed(1)}%/năm</td>
-                      <td className="py-2 px-3 text-right font-bold">{metricsB.irr.toFixed(1)}%/năm</td>
-                      <td className={`py-2 px-3 text-right font-bold ${metricsB.irr >= metricsA.irr ? 'text-emerald-600' : 'text-red-600'}`}>
-                        {(metricsB.irr - metricsA.irr) >= 0 ? '+' : ''}
-                        {(metricsB.irr - metricsA.irr).toFixed(1)}%
+                      <td className="py-2 px-3 text-right font-bold">{metricsA.irr !== null ? `${metricsA.irr.toFixed(1)}%/năm` : '—'}</td>
+                      <td className="py-2 px-3 text-right font-bold">{metricsB.irr !== null ? `${metricsB.irr.toFixed(1)}%/năm` : '—'}</td>
+                      <td className={`py-2 px-3 text-right font-bold ${metricsA.irr !== null && metricsB.irr !== null && metricsB.irr >= metricsA.irr ? 'text-emerald-600' : 'text-red-600'}`}>
+                        {metricsA.irr !== null && metricsB.irr !== null ? (<>{(metricsB.irr - metricsA.irr) >= 0 ? '+' : ''}{(metricsB.irr - metricsA.irr).toFixed(1)}%</>) : '—'}
                       </td>
                     </tr>
                   </tbody>

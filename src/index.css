@@ -216,6 +216,14 @@ body {
   box-shadow: 0 10px 15px -3px rgba(226, 232, 240, 0.5);
 }
 
+/* M21 (sửa 01/12/2026): trên mobile thanh nav cũng dính ở top-20 nên toolbar
+   phải lùi xuống dưới nav (~44px) kẻo bị che khi cuộn. */
+@media (max-width: 1023px) {
+  .toolbar-glass {
+    top: calc(5rem + 44px);
+  }
+}
+
 .demand-badge {
   @apply inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider;
 }

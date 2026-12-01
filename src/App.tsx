@@ -10,7 +10,7 @@ import { Chart as ChartJS, CategoryScale, LinearScale, BarElement, PointElement,
 import { Chart, Line } from 'react-chartjs-2';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
-import { KVDATA, PIN_DB, INV_DB, Province, Panel, Inverter } from './data/solarData';
+import { KVDATA, PIN_DB, INV_DB, calcClippingLossFactor, Province, Panel, Inverter } from './data/solarData';
 import {
   EVN_2026_META,
   RESIDENTIAL_TIERS_2026,
@@ -19,10 +19,12 @@ import {
   ADMIN_TARIFFS_2026,
   SURPLUS_POLICY_PRESETS,
   DEFAULT_SURPLUS_BUYBACK_PRICE,
+  SURPLUS_PRICE_SOURCE,
   SurplusPolicyId,
   applyVat,
   calculateKwhFromBill2026,
 } from './data/evn2026';
+import { calculateIRR } from './lib/finance';
 import SystemComparison from './components/SystemComparison';
 import SolarRegulations2026 from './components/SolarRegulations2026';
 import BatteryLifecycleSection from './components/BatteryLifecycleSection';
@@ -32,11 +34,47 @@ import {
   calculateBatteryLifecycle,
   getChemistrySpec,
 } from './data/batteryLifecycle';
+import WelcomeSplash from './components/WelcomeSplash';
 
 ChartJS.register(
   CategoryScale, LinearScale, BarElement, PointElement, LineElement, 
   Title, Tooltip, Legend, BarController, LineController, Filler
 );
+
+// S10/S11 (sửa 01/12/2026): đọc phản hồi AI an toàn trên bản web tĩnh.
+// GitHub Pages trả 404 dạng HTML nên res.json() ném SyntaxError trước khi res.ok
+// được xét. Đọc text rồi parse trong try; lỗi 404/body không phải JSON -> 'AI_UNAVAILABLE'.
+const AI_UNAVAILABLE_MSG = 'Máy chủ AI chưa khả dụng trên bản web tĩnh này. Tính năng AI cần chạy kèm máy chủ — liên hệ Zalo 0908923886.';
+async function parseAiResponse(res: Response): Promise<any> {
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    // body không phải JSON (vd. trang 404 HTML của GitHub Pages)
+  }
+  if (!res.ok) {
+    if (data && typeof data.error === 'string') throw new Error(data.error);
+    throw new Error('AI_UNAVAILABLE');
+  }
+  if (!data) throw new Error('AI_UNAVAILABLE');
+  return data;
+}
+
+// S12 (sửa 01/12/2026): class Tailwind PHẢI viết literal thì mới được biên dịch —
+// class ghép bằng template string lúc chạy (vd. `text-${c}-600`) không sinh ra CSS
+// nên màu cảnh báo an toàn bị mất. Tra cứu qua map tĩnh.
+const OM_STEP_COLORS: Record<string, { circle: string; label: string }> = {
+  orange: { circle: 'bg-orange-50 text-orange-600 border-orange-100', label: 'text-orange-600' },
+  red: { circle: 'bg-red-50 text-red-600 border-red-100', label: 'text-red-600' },
+};
+const OM_ITEM_COLORS: Record<string, { border: string; icon: string }> = {
+  amber: { border: 'border-amber-500', icon: 'text-amber-500' },
+  red: { border: 'border-red-500', icon: 'text-red-500' },
+  orange: { border: 'border-orange-500', icon: 'text-orange-500' },
+  blue: { border: 'border-blue-500', icon: 'text-blue-500' },
+  emerald: { border: 'border-emerald-500', icon: 'text-emerald-500' },
+};
 
 export default function App() {
   // --- State ---
@@ -50,8 +88,6 @@ export default function App() {
   const [panelEff, setPanelEff] = useState<number>(PIN_DB['jinko'][0].eff);
   const [panelTC, setPanelTC] = useState<number>(PIN_DB['jinko'][0].tc);
   const [panelArea, setPanelArea] = useState<number>(2.17);
-  const [panelDai, setPanelDai] = useState<number>(2094);
-  const [panelRong, setPanelRong] = useState<number>(1038);
   const [panelManual, setPanelManual] = useState<string>('');
 
   const [roofArea, setRoofArea] = useState<number>(100);
@@ -59,12 +95,17 @@ export default function App() {
   const [panelQty, setPanelQty] = useState<number>(36);
   const [systemCapacity, setSystemCapacity] = useState<number>(16.2);
 
+  // Mặc định: Huawei SUN2000-20KTL-M2 20 kW (Hiếu chốt 01/12/2026 để đồng bộ
+  // thương hiệu Huawei, thay SMA Sunny Tripower 15000TL 15 kW đề xuất trước đó).
+  // Hệ 16,2 kWp đi với inverter 5 kW cũ (DC/AC 3,24) bị cắt (clipping) gần một nửa
+  // sản lượng. Model 20 kW cho DC/AC = 0,81, clipping 0% — hơi thừa công suất so
+  // với hệ 16,2 kWp (thấp hơn khoảng khuyến nghị 1,1–1,3) nhưng không ảnh hưởng
+  // số liệu vì vốn đầu tư do người dùng nhập tay.
   const [invBrand, setInvBrand] = useState<string>('huawei');
-  const [invModel, setInvModel] = useState<string>(INV_DB['huawei'][0].model);
-  const [invKw, setInvKw] = useState<number>(INV_DB['huawei'][0].kw);
-  const [invEff, setInvEff] = useState<number>(INV_DB['huawei'][0].eff);
+  const [invModel, setInvModel] = useState<string>(INV_DB['huawei'][2].model);
+  const [invKw, setInvKw] = useState<number>(INV_DB['huawei'][2].kw);
+  const [invEff, setInvEff] = useState<number>(INV_DB['huawei'][2].eff);
   const [invQty, setInvQty] = useState<number>(1);
-  const [invManual, setInvManual] = useState<string>('');
 
   const [pr, setPr] = useState<number>(0.80);
   const [lossCable, setLossCable] = useState<number>(1.5);
@@ -104,6 +145,14 @@ export default function App() {
   const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [aiPriceFeedback, setAiPriceFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  // S11 (sửa 01/12/2026): cờ máy chủ AI không khả dụng (bản web tĩnh GitHub Pages
+  // không có backend nên mọi lệnh gọi /api/ai/* đều 404). Khi cờ này bật, cả 3 nút
+  // AI bị vô hiệu hoá và hiện ghi chú cố định hướng sang Zalo.
+  const [aiUnavailable, setAiUnavailable] = useState(false);
+  // M14: giá AI gợi ý chờ người dùng bấm "Áp dụng" (không tự ghi đè giá đang tính).
+  const [aiSuggestedPrice, setAiSuggestedPrice] = useState<number | null>(null);
+  // M12: dự báo bảo trì ước tính sơ bộ tại máy khi AI lỗi (không dùng AI).
+  const [localForecast, setLocalForecast] = useState<null | { status: string; reasons: string[]; checklist: string[] }>(null);
   const [newsRefreshNotice, setNewsRefreshNotice] = useState<string | null>(null);
   const [emailData, setEmailData] = useState({ name: '', to: '', project: '', note: '' });
 
@@ -111,7 +160,6 @@ export default function App() {
   const [activeMainTab, setActiveMainTab] = useState<'calc' | 'news' | 'weather' | 'om-inv'>('calc');
   const [showFloating, setShowFloating] = useState(false);
   const [showBackToTop, setShowBackToTop] = useState(false);
-  const [visitorCount, setVisitorCount] = useState(0);
   const [weather, setWeather] = useState<any>(null);
   const [weatherDaily, setWeatherDaily] = useState<{
     date: string;
@@ -215,14 +263,16 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: userMsg, history: prevHistory }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Không thể kết nối AI');
-      }
+      const data = await parseAiResponse(res);
       setChatMessages(prev => [...prev, { role: 'ai', text: data.text || "Xin lỗi, tôi không thể trả lời lúc này." }]);
     } catch (error) {
       console.error("Chat AI Error:", error);
-      setChatMessages(prev => [...prev, { role: 'ai', text: 'Xin lỗi, tôi gặp chút sự cố kỹ thuật. Bạn có thể liên hệ trực tiếp với tư vấn viên qua Zalo: 0908923886 để được hỗ trợ ngay nhé!' }]);
+      if (error instanceof Error && error.message === 'AI_UNAVAILABLE') {
+        setAiUnavailable(true);
+        setChatMessages(prev => [...prev, { role: 'ai', text: AI_UNAVAILABLE_MSG }]);
+      } else {
+        setChatMessages(prev => [...prev, { role: 'ai', text: 'Xin lỗi, tôi gặp chút sự cố kỹ thuật. Bạn có thể liên hệ trực tiếp với tư vấn viên qua Zalo: 0908923886 để được hỗ trợ ngay nhé!' }]);
+      }
     } finally {
       setIsChatLoading(false);
     }
@@ -308,13 +358,6 @@ export default function App() {
   };
 
   useEffect(() => {
-    // Visitor counter simulation
-    const base = parseInt(localStorage.getItem("nhpc_solar_total") || localStorage.getItem("vs_total") || "0");
-    const newCount = base === 0 ? Math.floor(Math.random() * 3500) + 1200 : base + 1;
-    localStorage.setItem("nhpc_solar_total", newCount.toString());
-    localStorage.removeItem("vs_total");
-    setVisitorCount(newCount);
-
     // Initial Weather fetch
     fetchWeather();
 
@@ -353,37 +396,64 @@ export default function App() {
           vatRate,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Không thể kết nối AI');
-      }
+      const data = await parseAiResponse(res);
       const suggested = Number(data.suggestedPrice) || 0;
       const text = data.text || '';
-      if (suggested > 0) {
-        setSelectedBasePrice(null);
-        setElecPrice(suggested);
-        setAiPriceFeedback({ text, type: 'success' });
+      // M14 (sửa 01/12/2026): chỉ chấp nhận giá AI gợi ý trong khoảng hợp lý
+      // 1.000–6.000 đ/kWh (đã gồm VAT); không tự ghi đè giá đang tính mà hiện
+      // gợi ý để người dùng bấm "Áp dụng". Bỏ hẳn nhánh trích số bằng regex
+      // (regex khớp cả "2892" trong "QĐ 2892" trước giá thật).
+      if (suggested >= 1000 && suggested <= 6000) {
+        setAiSuggestedPrice(suggested);
+        setAiPriceFeedback({ text: `AI đề xuất ${suggested.toLocaleString('vi-VN')} đ/kWh (đã gồm VAT). ${text}`, type: 'success' });
+      } else if (suggested > 0) {
+        setAiPriceFeedback({ text: `AI đề xuất giá ${suggested.toLocaleString('vi-VN')} đ/kWh, ngoài khoảng hợp lý (1.000–6.000 đ/kWh) nên đã giữ nguyên giá hiện tại.`, type: 'error' });
       } else {
-        const priceMatch = text.match(/\d{1,}\.\d{3}|\d{4}/);
-        if (priceMatch) {
-          const fallbackPrice = Number(priceMatch[0].replace('.', ''));
-          setSelectedBasePrice(null);
-          setElecPrice(fallbackPrice);
-        }
         setAiPriceFeedback({ text: text || 'Đã nhận phản hồi từ AI.', type: 'success' });
       }
     } catch (error) {
       console.error("AI Error:", error);
-      setAiPriceFeedback({
-        text: error instanceof Error ? error.message : "Không thể kết nối với AI để lấy giá điện. Vui lòng thử lại.",
-        type: 'error',
-      });
+      if (error instanceof Error && error.message === 'AI_UNAVAILABLE') {
+        setAiUnavailable(true);
+        setAiPriceFeedback({ text: AI_UNAVAILABLE_MSG, type: 'error' });
+      } else {
+        setAiPriceFeedback({
+          text: error instanceof Error ? error.message : "Không thể kết nối với AI để lấy giá điện. Vui lòng thử lại.",
+          type: 'error',
+        });
+      }
     } finally {
       setIsAiLoading(false);
     }
   };
 
   // --- Handlers ---
+  // M24 (sửa 01/12/2026): tên dòng giá đang chọn, tra từ các bảng giá theo
+  // selectedBasePrice — để hiển thị "Đã chọn: ..." cạnh ô giá tính toán thay vì
+  // âm thầm đổi giá khi bấm tab/bảng giá.
+  const getSelectedTariffLabel = (): string | null => {
+    if (selectedBasePrice === null) return null;
+    const v = selectedBasePrice;
+    for (const t of RESIDENTIAL_TIERS_2026) {
+      if (t.basePrice === v) return `Sinh hoạt — Bậc ${t.tier} (${t.rangeLabel} kWh)`;
+    }
+    const tou = (rows: { voltageLabel: string; normal: number; peak: number; offPeak: number; groupLabel?: string }[], group: string): string | null => {
+      for (const r of rows) {
+        const g = r.groupLabel ? `${group} (${r.groupLabel}) — ` : `${group} — `;
+        if (r.normal === v) return `${g}${r.voltageLabel}, giờ bình thường`;
+        if (r.peak === v) return `${g}${r.voltageLabel}, giờ cao điểm`;
+        if (r.offPeak === v) return `${g}${r.voltageLabel}, giờ thấp điểm`;
+      }
+      return null;
+    };
+    const fromTou = tou(PRODUCTION_TARIFFS_2026, 'Sản xuất') || tou(BUSINESS_TARIFFS_2026, 'Kinh doanh');
+    if (fromTou) return fromTou;
+    for (const r of ADMIN_TARIFFS_2026) {
+      if (r.basePrice === v) return `HCSN — ${r.groupLabel}, ${r.voltageLabel}`;
+    }
+    return null;
+  };
+
   const selectTariffBasePrice = (basePrice: number) => {
     setSelectedBasePrice(basePrice);
     setElecPrice(applyVat(basePrice, vatRate));
@@ -418,10 +488,12 @@ export default function App() {
   };
 
   const calculateCapacityFromDemand = (kwh: number) => {
-    if (kwh > 0 && sunHours > 0) {
-      // Required Daily kWh = Monthly kWh / 30
+    // M6 (sửa 01/12/2026): dùng 365/12 ngày/tháng thay vì 30 ngày; chặn sunHours/pr <= 0
+    // để không tính ra Infinity. Công thức định cỡ dùng PR (đã là PR hiệu dụng sau S1).
+    if (kwh > 0 && sunHours > 0 && pr > 0) {
+      // Required Daily kWh = Monthly kWh / (365/12)
       // Required kWp = Daily kWh / (Sun Hours * PR)
-      const dailyKwh = kwh / 30;
+      const dailyKwh = kwh / (365 / 12);
       const requiredKwp = dailyKwh / (sunHours * pr);
       handleSystemCapacityChange(Number(requiredKwp.toFixed(2)));
     }
@@ -452,8 +524,6 @@ export default function App() {
     if (d) {
       setPanelModel(model);
       setPanelWp(d.wp);
-      setPanelDai(d.dai);
-      setPanelRong(d.rong);
       setPanelEff(d.eff);
       setPanelTC(d.tc);
       const area = (d.dai * d.rong) / 1e6;
@@ -521,12 +591,26 @@ export default function App() {
 
   // --- Calculations ---
   const results = useMemo(() => {
-    const tempLoss = Math.abs(panelTC) * (tempAvg - 25) / 100;
-    const prEff = pr * (1 - lossCable / 100) * (1 - lossDust / 100) * (invEff / 100) * (1 - tempLoss);
-    
+    // S1 (sửa 01/12/2026): PR là hệ số hiệu suất tổng, đã bao gồm toàn bộ suy hao
+    // (cáp, bụi, inverter, nhiệt) nên KHÔNG nhân thêm các hệ số riêng lẻ nữa.
+    // Nhân thêm là trừ trùng suy hao: PR thực chỉ còn ~73,5% thay vì 80% như slider ghi.
+    // Các slider cáp/bụi/inverter/nhiệt ở giao diện chỉ còn dùng tham khảo khi ước tính PR.
+    const prEff = pr;
+
     const csLapDat = (panelQty * panelWp) / 1000;
     const csDinh = csLapDat * prEff;
-    const slNgay = csDinh * sunHours;
+    // S2 (sửa 01/12/2026): tổn thất clipping — mô hình đường cong nắng hình sin trong ngày.
+    // Giả định: công suất DC tức thời P(t) = csDinh * sin(pi*t/D), với D = (pi/2)*sunHours
+    // (chọn D sao cho tích phân một ngày đúng bằng csDinh*sunHours như công thức cũ khi
+    // không bị cắt); công suất AC bị giới hạn bởi invKw*invQty, phần vượt ngưỡng bị cắt
+    // hoàn toàn. Tính bằng công thức kín trong calcClippingLossFactor (data/solarData.ts).
+    const acKwTotal = invKw * invQty;
+    const clipLossFactor = calcClippingLossFactor(csDinh, acKwTotal);
+    // S13 (sửa 01/12/2026): công suất AC đỉnh thật = min(công suất DC hiệu dụng,
+    // công suất AC của inverter); đơn vị hiển thị là kW, không phải kWp.
+    const csAC = Math.min(csDinh, acKwTotal);
+    const clippingKwhYear = csDinh * sunHours * 365 * clipLossFactor;
+    const slNgay = csDinh * sunHours * (1 - clipLossFactor);
     const slNam = slNgay * 365;
     const co2 = slNam * 0.000533;
     const yield_val = csLapDat > 0 ? Math.round(slNam / csLapDat) : 0;
@@ -536,21 +620,43 @@ export default function App() {
     const usableBatteryCapacity = hasBattery ? (batteryCapacity * (batteryDod / 100) * (batteryEfficiency / 100)) : 0;
     const selfConsumedDirectKwh = slNam * (selfConsumptionRate / 100);
     const remainingDayKwh = Math.max(0, slNam - selfConsumedDirectKwh);
+    // M9 (sửa 01/12/2026): nhu cầu điện đêm tính theo tiêu thụ thật của khách
+    // (kWh/ngày), không nhân tỉ lệ ban đêm với sản lượng. Chưa nhập tiêu thụ tháng
+    // (monthlyKwh = 0) thì giữ cách tính cũ theo sản lượng (xem nhãn ở giao diện).
+    const nightDemandKwhPerDay = monthlyKwh > 0
+      ? (monthlyKwh * 12 / 365) * (nightConsumption / 100)
+      : slNgay * (nightConsumption / 100);
     const dailyKwhBattery = hasBattery
-      ? Math.min(remainingDayKwh / 365, slNgay * (nightConsumption / 100), usableBatteryCapacity)
+      ? Math.min(remainingDayKwh / 365, nightDemandKwhPerDay, usableBatteryCapacity)
       : 0;
     const yearlyKwhBattery = dailyKwhBattery * 365;
     const totalBatteryCost = hasBattery ? (batteryCapacity * batteryCostPerKwh * 1e6) : 0;
     const batteryMaxPower = hasBattery ? (batteryCapacity * batteryCRate) : 0;
 
     // Self-consumption & Surplus Export (NĐ 58/2025 & NĐ 243/2026)
-    const totalSelfUsedKwh = Math.min(slNam, selfConsumedDirectKwh + yearlyKwhBattery);
+    // S3 (sửa 01/12/2026): chặn lượng tự dùng theo phụ tải thật của khách.
+    // monthlyKwh = 0 (chưa nhập) thì không chặn; đã nhập thì tự dùng cả năm không thể
+    // vượt tổng tiêu thụ cả năm (monthlyKwh * 12).
+    const annualConsumptionKwh = monthlyKwh > 0 ? monthlyKwh * 12 : Infinity;
+    const totalSelfUsedKwh = Math.min(slNam, selfConsumedDirectKwh + yearlyKwhBattery, annualConsumptionKwh);
     const actualSelfUsePercent = slNam > 0 ? (totalSelfUsedKwh / slNam) * 100 : selfConsumptionRate;
-    const rawSurplusKwh = Math.max(0, slNam - totalSelfUsedKwh);
+    // S4 (sửa 01/12/2026): trần bán dư áp theo TỪNG THÁNG trên Ai tháng
+    // (Điều 14 NĐ 58/2025/NĐ-CP sửa bởi NĐ 243/2026/NĐ-CP), không áp theo năm.
+    // Ai tháng = sản lượng tháng tại đầu ra inverter = slNam * hệ số tháng (đã chuẩn hóa, tổng = 1).
+    // Giả định: tỉ lệ tự dùng áp đều theo tháng (tự dùng tháng = tổng tự dùng năm * hệ số tháng)
+    // vì app chỉ có tổng tiêu thụ tháng của khách, chưa có phân bổ tiêu thụ theo tháng.
+    // Phần vượt trần của tháng nào thì tháng đó không được thanh toán (cộng dồn vào curtailedKwh).
     const policyPreset = SURPLUS_POLICY_PRESETS.find(p => p.id === surplusPolicy) || SURPLUS_POLICY_PRESETS[0];
-    const maxExportAllowedKwh = slNam * (policyPreset.maxExportPercent / 100);
-    const exportedKwh = Math.min(rawSurplusKwh, maxExportAllowedKwh);
-    const curtailedKwh = Math.max(0, rawSurplusKwh - exportedKwh);
+    let exportedKwh = 0;
+    let curtailedKwh = 0;
+    for (let m = 0; m < 12; m++) {
+      const prodM = slNam * province.monthly[m];
+      const selfM = totalSelfUsedKwh * province.monthly[m];
+      const surplusM = Math.max(0, prodM - selfM);
+      const capM = prodM * (policyPreset.maxExportPercent / 100);
+      exportedKwh += Math.min(surplusM, capM);
+      curtailedKwh += Math.max(0, surplusM - capM);
+    }
 
     const selfUseSavingsYear = totalSelfUsedKwh * elecPrice;
     const surplusRevenueYear = exportedKwh * Math.max(0, surplusSellPrice);
@@ -579,11 +685,14 @@ export default function App() {
 
     // Financial
     const totalInvestment = (investment * 1e6) + totalBatteryCost;
-    const effectiveYearlySavings = tienNam;
     
     let total25 = 0;
     let totalBatteryReplacementCost25 = 0;
-    let tn = effectiveYearlySavings;
+    // M5 (sửa 01/12/2026): tăng giá điện lẻ chỉ áp cho phần tự dùng; doanh thu bán dư
+    // theo giá thị trường bình quân do NSMO công bố hằng năm, không tăng theo biểu giá
+    // bán lẻ nên hệ số tăng riêng mặc định 0%/năm (chỉ suy giảm theo độ suy hao tấm pin).
+    let tnSelf = selfUseSavingsYear;
+    let tnExport = surplusRevenueYear;
     let gp = 1;
     const yearlyCashFlow: {
       year: number;
@@ -604,10 +713,12 @@ export default function App() {
         cumulativeProfitNoReplace: -totalInvestment,
       }
     ];
-    let exactPaybackYear: number | null = totalInvestment <= 0 ? 0 : null;
+    // S16 (sửa 01/12/2026): không dùng fallback hoàn vốn đơn giản nữa — chưa hoàn vốn
+    // trong 25 năm thì payback là null (hiển thị "> 25 năm"), chưa nhập vốn thì "—".
+    let exactPaybackYear: number | null = null;
 
     for (let i = 1; i <= 25; i++) {
-      const annualSavings = tn * gp;
+      const annualSavings = tnSelf * gp + tnExport;
       const batteryReplacementCost = replacementCostMap.get(i) || 0;
       const netAnnualCashFlow = annualSavings - batteryReplacementCost;
       const prevCumProfit = yearlyCashFlow[i - 1].cumulativeProfit;
@@ -634,17 +745,19 @@ export default function App() {
       });
 
       gp *= (1 + priceIncrease / 100);
-      tn *= (1 - degradation / 100);
+      tnSelf *= (1 - degradation / 100);
+      tnExport *= (1 - degradation / 100);
     }
     const netProfitWithoutReplacement25 = total25 - totalInvestment;
     const netProfit25 = netProfitWithoutReplacement25 - totalBatteryReplacementCost25;
-    const payback = exactPaybackYear !== null
-      ? exactPaybackYear
-      : (effectiveYearlySavings > 0 ? (totalInvestment / effectiveYearlySavings) : 0);
-    const irr = totalInvestment > 0 ? (netProfit25 / totalInvestment / 25 * 100) : 0;
+    const payback: number | null = exactPaybackYear;
+    // S15 (sửa 01/12/2026): IRR thật bằng phương pháp chia đôi trên NPV dòng tiền
+    // ròng từng năm; không giải được thì null (hiển thị "—").
+    const irr = calculateIRR(yearlyCashFlow.map(c => c.netAnnualCashFlow));
 
     return {
-      csLapDat, csDinh, slNgay, slNam, tienNam, co2, yield_val, dcac,
+      csLapDat, csDinh, csAC, slNgay, slNam, tienNam, co2, yield_val, dcac,
+      clipLossFactor, clippingKwhYear,
       total25, netProfit25, netProfitWithoutReplacement25,
       totalBatteryReplacementCost25,
       payback, irr, totalInvestment, exactPaybackYear, yearlyCashFlow,
@@ -654,14 +767,22 @@ export default function App() {
       exportedKwh, curtailedKwh, selfUseSavingsYear, surplusRevenueYear,
       maxExportPercent: policyPreset.maxExportPercent,
     };
-  }, [panelQty, panelWp, pr, lossCable, lossDust, invEff, tempAvg, panelTC, sunHours, elecPrice, investment, degradation, priceIncrease, invKw, invQty, hasBattery, batteryCapacity, batteryDod, batteryEfficiency, batteryCostPerKwh, nightConsumption, batteryCRate, batteryChemistry, dischargeProfile, customCyclesPerDay, includeBatteryReplacement, batteryPriceTrend, selfConsumptionRate, surplusPolicy, surplusSellPrice]);
+  }, [panelQty, panelWp, pr, lossCable, lossDust, invEff, tempAvg, panelTC, sunHours, elecPrice, investment, degradation, priceIncrease, invKw, invQty, hasBattery, batteryCapacity, batteryDod, batteryEfficiency, batteryCostPerKwh, nightConsumption, batteryCRate, batteryChemistry, dischargeProfile, customCyclesPerDay, includeBatteryReplacement, batteryPriceTrend, selfConsumptionRate, surplusPolicy, surplusSellPrice, province, monthlyKwh]);
 
   // --- Chart Data ---
   const chartData = useMemo(() => {
     const months = ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"];
     const slM = province.monthly.map(f => Math.round(f * results.slNam));
-    const effectiveRate = results.slNam > 0 ? results.tienNam / results.slNam : elecPrice;
-    const revM = slM.map(s => Math.round(s * effectiveRate / 1000));
+    // M10 (sửa 01/12/2026): doanh thu từng tháng tính từ sản lượng tháng, tỉ lệ tự dùng
+    // tháng và trần bán dư tháng (cùng vòng lặp tháng của S4), không nhân giá pha trộn
+    // bình quân năm cho mọi tháng.
+    const revM = province.monthly.map(f => {
+      const prodM = results.slNam * f;
+      const selfM = results.totalSelfUsedKwh * f;
+      const surplusM = Math.max(0, prodM - selfM);
+      const exportedM = Math.min(surplusM, prodM * (results.maxExportPercent / 100));
+      return Math.round((selfM * elecPrice + exportedM * surplusSellPrice) / 1000);
+    });
 
     return {
       labels: months,
@@ -676,7 +797,7 @@ export default function App() {
         },
         {
           type: 'line' as const,
-          label: 'Doanh thu (nghìn đ)',
+          label: 'Lợi ích quy đổi (nghìn đ)',
           data: revM,
           borderColor: '#f9a825',
           backgroundColor: 'transparent',
@@ -688,7 +809,7 @@ export default function App() {
         }
       ],
     };
-  }, [province, results.slNam, results.tienNam, elecPrice]);
+  }, [province, results.slNam, results.totalSelfUsedKwh, results.maxExportPercent, elecPrice, surplusSellPrice]);
 
   const chartOptions = {
     responsive: true,
@@ -823,7 +944,7 @@ export default function App() {
             panelModel: panelModel || panelManual || 'N/A',
             panelQty,
             inverterBrand: invBrand.toUpperCase(),
-            inverterModel: invModel || invManual || 'N/A',
+            inverterModel: invModel || 'N/A',
             invKw,
             invQty,
             dcAcRatio: Number(results.dcac.toFixed(2)),
@@ -839,14 +960,29 @@ export default function App() {
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Không thể phân tích dự báo bảo trì.');
-      }
+      const data = await parseAiResponse(res);
       setMaintenanceForecast(data);
+      setLocalForecast(null);
     } catch (err) {
       console.error('Maintenance forecast error:', err);
-      setForecastError(err instanceof Error ? err.message : 'Lỗi kết nối máy chủ AI.');
+      // M12/S11 (sửa 01/12/2026): lỗi AI không hiện chuỗi SyntaxError thô nữa;
+      // hiện thông báo thân thiện + dự báo sơ bộ ước tính tại máy từ số liệu sẵn có.
+      setMaintenanceForecast(null);
+      if (err instanceof Error && err.message === 'AI_UNAVAILABLE') {
+        setAiUnavailable(true);
+        setForecastError('Máy chủ AI chưa khả dụng trên bản web tĩnh này — dưới đây là ước tính sơ bộ từ số liệu của bạn.');
+      } else {
+        setForecastError('Không thể phân tích dự báo bảo trì lúc này — dưới đây là ước tính sơ bộ từ số liệu của bạn.');
+      }
+      const reasons: string[] = [];
+      if (recent3Performance < 93) reasons.push(`Hiệu suất 3 tháng gần nhất chỉ ${recent3Performance.toFixed(1)}% (dưới 93%) — nên kiểm tra và vệ sinh tấm pin.`);
+      if (daysSinceCleaning > 90) reasons.push(`Đã ${daysSinceCleaning} ngày chưa vệ sinh tấm pin (khuyến nghị ≤ 90 ngày).`);
+      if (daysSinceInverterCheck > 180) reasons.push(`Đã ${daysSinceInverterCheck} ngày chưa kiểm tra inverter (khuyến nghị ≤ 180 ngày).`);
+      setLocalForecast({
+        status: reasons.length > 0 ? 'CẦN CHÚ Ý' : 'TỐT',
+        reasons,
+        checklist: ['Vệ sinh tấm pin bằng nước sạch, tránh giờ nắng gắt', 'Kiểm tra đầu nối MC4, DC switch và dây cáp', 'Xem lịch sử cảnh báo/lỗi trên inverter'],
+      });
     } finally {
       setIsForecastLoading(false);
     }
@@ -1040,18 +1176,18 @@ export default function App() {
 Khu vực     : ${province.ten}
 Số tấm PIN  : ${panelQty} tấm × ${panelWp} Wp
 Tấm pin     : ${panelBrand.toUpperCase()} / ${panelModel || panelManual || '—'}
-Inverter    : ${invBrand.toUpperCase()} / ${invModel || invManual || '—'}
+Inverter    : ${invBrand.toUpperCase()} / ${invModel || '—'}
 Hệ số PR    : ${(pr * 100).toFixed(0)}%${batterySection}
 -------------------------------------------------------
 Công suất lắp đặt   : ${results.csLapDat.toFixed(2)} kWp
-Công suất đỉnh (AC) : ${results.csDinh.toFixed(2)} kWp
+Công suất đỉnh (AC) : ${results.csAC.toFixed(2)} kW
 Điện năng / ngày    : ${results.slNgay.toFixed(2)} kWh
-Điện năng / năm     : ${Math.round(results.slNam).toLocaleString()} kWh (Tự dùng ${results.actualSelfUsePercent.toFixed(0)}% · Bán dư ${Math.round(results.exportedKwh).toLocaleString()} kWh)
+Điện năng / năm     : ${Math.round(results.slNam).toLocaleString('vi-VN')} kWh (Tự dùng ${results.actualSelfUsePercent.toFixed(0)}% · Bán dư ${Math.round(results.exportedKwh).toLocaleString('vi-VN')} kWh)
 Specific Yield      : ${results.yield_val} kWh/kWp/năm
 -------------------------------------------------------
-Giá điện (VAT ${Math.round(vatRate * 100)}%)  : ${elecPrice.toLocaleString()} đ/kWh | Giá bán dư: ${surplusSellPrice.toLocaleString('vi-VN')} đ/kWh
-Tiết kiệm / tháng   : ${Math.round(results.tienNam / 12).toLocaleString()} đồng
-Tổng lợi ích / năm  : ${Math.round(results.tienNam).toLocaleString()} đồng (Tự dùng ${Math.round(results.selfUseSavingsYear).toLocaleString()} đ + Bán dư ${Math.round(results.surplusRevenueYear).toLocaleString()} đ)${hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0 ? `\nChi phí thay pin 25N: -${Math.round(results.totalBatteryReplacementCost25).toLocaleString()} đồng\nLợi nhuận ròng 25N  : ${Math.round(results.netProfit25).toLocaleString()} đồng` : ''}
+Giá điện (VAT ${Math.round(vatRate * 100)}%)  : ${elecPrice.toLocaleString('vi-VN')} đ/kWh | Giá bán dư: ${surplusSellPrice.toLocaleString('vi-VN')} đ/kWh
+Tiết kiệm bình quân / tháng : ${Math.round(results.tienNam / 12).toLocaleString('vi-VN')} đồng
+Tổng lợi ích / năm  : ${Math.round(results.tienNam).toLocaleString('vi-VN')} đồng (Tự dùng ${Math.round(results.selfUseSavingsYear).toLocaleString('vi-VN')} đ + Bán dư ${Math.round(results.surplusRevenueYear).toLocaleString('vi-VN')} đ)${hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0 ? `\nChi phí thay pin 25N: -${Math.round(results.totalBatteryReplacementCost25).toLocaleString('vi-VN')} đồng\nLợi nhuận ròng 25N  : ${Math.round(results.netProfit25).toLocaleString('vi-VN')} đồng` : ''}
 Giảm phát thải CO₂  : ${results.co2.toFixed(2)} tấn/năm
 -------------------------------------------------------
 NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
@@ -1167,6 +1303,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
 
   return (
     <div className="min-h-screen font-sans">
+      <WelcomeSplash />
       {/* Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-50 shadow-sm">
         <div className="max-w-6xl mx-auto px-4 h-20 flex items-center justify-between">
@@ -1205,7 +1342,6 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
               <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Hotline 24/7</span>
               <a href="tel:0908923886" className="text-emerald-600 font-black text-sm">0908.923.886</a>
             </div>
-            <button className="lg:hidden p-2 text-slate-600"><Layout size={24} /></button>
           </div>
         </div>
       </header>
@@ -1603,13 +1739,13 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   ].map((step, i) => (
                     <div key={i} className={`p-5 rounded-2xl border-2 shadow-sm flex gap-4 transition-colors ${step.c === 'red' ? 'bg-red-50 border-red-100 animate-pulse' : 'bg-white border-slate-100 hover:border-orange-200'}`}>
                       <div className="flex-shrink-0 flex flex-col items-center">
-                        <div className={`w-10 h-10 rounded-full bg-${step.c === 'red' ? 'red-50' : 'orange-50'} flex items-center justify-center text-${step.c}-600 font-black text-xs border border-${step.c === 'red' ? 'red-100' : 'orange-100'}`}>
+                        <div className={`w-10 h-10 rounded-full ${(OM_STEP_COLORS[step.c] || OM_STEP_COLORS.orange).circle} flex items-center justify-center font-black text-xs border`}>
                           {i + 1}
                         </div>
                         {i < 5 && <div className="w-0.5 h-full bg-slate-100 mt-2"></div>}
                       </div>
                       <div>
-                        <div className={`text-[10px] font-black text-${step.c}-600 mb-1 uppercase tracking-widest`}>{step.s}</div>
+                        <div className={`text-[10px] font-black ${(OM_STEP_COLORS[step.c] || OM_STEP_COLORS.orange).label} mb-1 uppercase tracking-widest`}>{step.s}</div>
                         <div className="text-sm font-black text-slate-800 mb-1">{step.t}</div>
                         <div className="text-[11px] text-slate-500 leading-relaxed">{step.d}</div>
                       </div>
@@ -1651,8 +1787,8 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                 { i: <CheckCircle2 />, t: "Bảo hộ (PPE)", d: "Găng cách điện, kính, giày cách điện, mũ. Không làm khi mưa.", c: "blue" },
                 { i: <Phone />, t: "Hỗ trợ 24/7", d: "Gọi 0908.923.886 nếu inverter báo động hoặc switch tự ngắt.", c: "emerald" }
               ].map((item, i) => (
-                <div key={i} className={`bg-white p-6 rounded-2xl border-l-4 border-${item.c}-500 shadow-sm hover:translate-y-[-4px] transition-all`}>
-                  <div className={`text-${item.c}-500 mb-4`}>{item.i}</div>
+                <div key={i} className={`bg-white p-6 rounded-2xl border-l-4 ${(OM_ITEM_COLORS[item.c] || OM_ITEM_COLORS.amber).border} shadow-sm hover:translate-y-[-4px] transition-all`}>
+                  <div className={`${(OM_ITEM_COLORS[item.c] || OM_ITEM_COLORS.amber).icon} mb-4`}>{item.i}</div>
                   <div className="text-sm font-black text-slate-800 mb-2 uppercase tracking-wide">{item.t}</div>
                   <div className="text-[11px] text-slate-500 leading-relaxed font-medium">{item.d}</div>
                 </div>
@@ -1686,7 +1822,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   }}
                   className="btn btn-green text-[10px] py-1 px-3"
                 >
-                  CẬP NHẬT MỚI
+                  Xem ghi chú cập nhật
                 </button>
               </div>
               <div className="card-body space-y-8">
@@ -1884,7 +2020,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                       </div>
                       <div>
                         <div className="text-[11px] text-orange-700 font-bold uppercase tracking-wider">Gợi ý công suất lắp đặt</div>
-                        <div className="text-2xl font-black text-orange-950">~ {((monthlyKwh / 30) / (sunHours * pr)).toFixed(2)} kWp</div>
+                        <div className="text-2xl font-black text-orange-950">~ {(sunHours > 0 && pr > 0 ? ((monthlyKwh / (365 / 12)) / (sunHours * pr)).toFixed(2) : '—')} kWp</div>
                       </div>
                     </div>
                     <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
@@ -2118,7 +2254,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                     <h4 className="text-xs font-bold text-purple-900 uppercase tracking-wider">Cấu hình sử dụng</h4>
                   </div>
                   <div className="fg">
-                    <label className="text-[11px] text-slate-600 font-bold">Tỷ lệ điện tiêu thụ ban đêm (%)</label>
+                    <label className="text-[11px] text-slate-600 font-bold">{monthlyKwh > 0 ? 'Tỷ lệ điện tiêu thụ ban đêm (%)' : 'Tỉ lệ sản lượng dùng vào ban đêm (%)'}</label>
                     <div className="flex items-center gap-4">
                       <input 
                         type="range" 
@@ -2130,7 +2266,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                       />
                       <span className="text-sm font-black text-purple-900 w-10">{nightConsumption}%</span>
                     </div>
-                    <p className="text-[9px] text-slate-500 italic mt-1">Lượng điện mặt trời nạp vào pin để dùng khi trời tối.</p>
+                    <p className="text-[9px] text-slate-500 italic mt-1">{monthlyKwh > 0 ? 'Lượng điện mặt trời nạp vào pin để dùng khi trời tối.' : 'Chưa nhập tiêu thụ tháng nên tỉ lệ này đang tính theo sản lượng — nhập tiêu thụ tháng để tính theo nhu cầu đêm thật.'}</p>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4">
                     <div className="bg-white p-3 rounded-xl border border-purple-100 shadow-sm">
@@ -2191,7 +2327,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                 <Zap size={16} className="text-blue-600" />
                 <h3 className="flex-1 text-slate-900">Tự sản tự tiêu & Bán điện dư lên lưới (NĐ 58/2025 · NĐ 243/2026)</h3>
                 <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-blue-600 text-white">
-                  Trần bán dư {results.maxExportPercent}%
+                  {surplusPolicy === 'nd243_agree' ? 'Thỏa thuận >50%' : `Trần bán dư ${results.maxExportPercent}%`}
                 </span>
               </div>
               <div className="card-body space-y-4">
@@ -2246,6 +2382,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                         Mặc định
                       </button>
                     </div>
+                    <p className="text-[9px] text-slate-500 italic mt-1">Nguồn: {SURPLUS_PRICE_SOURCE}.</p>
                   </div>
                 </div>
 
@@ -2283,6 +2420,9 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                     </div>
                   </div>
                 </div>
+                <p className="text-[10px] text-slate-500 leading-snug mt-3">
+                  Trần bán dư áp theo từng tháng trên sản lượng tháng (Điều 14 NĐ 58/2025 sửa bởi NĐ 243/2026); phần vượt trần tháng không được thanh toán. Tỉ lệ tự dùng được áp đều theo tháng do chưa có phân bổ tiêu thụ theo tháng.
+                </p>
               </div>
             </div>
 
@@ -2301,13 +2441,18 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   </div>
                   <div className="rcard bl">
                     <div className="text-[11px] font-medium text-blue-700 mb-1">Công suất đỉnh (AC)</div>
-                    <div className="rcard-val">{results.csDinh.toFixed(2)}</div>
-                    <div className="text-[10px] text-blue-500 mt-1">kWp</div>
+                    <div className="rcard-val">{results.csAC.toFixed(2)}</div>
+                    <div className="text-[10px] text-blue-500 mt-1">kW</div>
                   </div>
                   <div className="rcard bl">
                     <div className="text-[11px] font-medium text-blue-700 mb-1">DC/AC Ratio</div>
                     <div className="rcard-val">{results.dcac.toFixed(2)}</div>
                     <div className="text-[10px] text-blue-500 mt-1">Khuyến nghị 1.1 - 1.3</div>
+                    {results.dcac > 1.3 && (
+                      <div className="text-[10px] text-red-600 font-bold mt-1 leading-snug">
+                        Inverter quá nhỏ so với dàn pin — đang cắt (clipping) {(results.clipLossFactor * 100).toFixed(1)}% sản lượng (~{Math.round(results.clippingKwhYear).toLocaleString('vi-VN')} kWh/năm). Nên chọn inverter lớn hơn.
+                      </div>
+                    )}
                   </div>
                   <div className="rcard gr">
                     <div className="text-[11px] font-medium text-emerald-700 mb-1">Điện năng / ngày</div>
@@ -2316,7 +2461,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   </div>
                   <div className="rcard gr">
                     <div className="text-[11px] font-medium text-emerald-700 mb-1">Điện năng / năm</div>
-                    <div className="rcard-val">{Math.round(results.slNam).toLocaleString()}</div>
+                    <div className="rcard-val">{Math.round(results.slNam).toLocaleString('vi-VN')}</div>
                     <div className="text-[10px] text-emerald-500 mt-1">kWh/năm</div>
                   </div>
                   <div className="rcard gr">
@@ -2325,13 +2470,13 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                     <div className="text-[10px] text-emerald-500 mt-1">kWh/kWp/năm</div>
                   </div>
                   <div className="rcard or">
-                    <div className="text-[11px] font-medium text-orange-700 mb-1">Tổng lợi ích / tháng</div>
-                    <div className="rcard-val">{Math.round(results.tienNam / 12).toLocaleString()}</div>
+                    <div className="text-[11px] font-medium text-orange-700 mb-1">Tổng lợi ích bình quân / tháng</div>
+                    <div className="rcard-val">{Math.round(results.tienNam / 12).toLocaleString('vi-VN')}</div>
                     <div className="text-[10px] text-orange-500 mt-1">đồng (tự dùng + bán dư)</div>
                   </div>
                   <div className="rcard or">
                     <div className="text-[11px] font-medium text-orange-700 mb-1">Tổng lợi ích / năm</div>
-                    <div className="rcard-val">{Math.round(results.tienNam).toLocaleString()}</div>
+                    <div className="rcard-val">{Math.round(results.tienNam).toLocaleString('vi-VN')}</div>
                     <div className="text-[10px] text-orange-500 mt-1">đồng (tự dùng + bán dư)</div>
                   </div>
                   <div className="rcard or">
@@ -2360,19 +2505,20 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   
                   {(investment > 0 || results.totalBatteryCost > 0) && (
                     <div className="bg-emerald-50 rounded-xl p-4 border border-emerald-100">
-                      <table className="hv-table">
+                      <div className="overflow-x-auto">
+                      <table className="hv-table min-w-[520px]">
                         <tbody>
-                          <tr><td>Vốn đầu tư thiết bị Solar</td><td>{(investment * 1e6).toLocaleString()} đ</td></tr>
+                          <tr><td>Vốn đầu tư thiết bị Solar</td><td>{(investment * 1e6).toLocaleString('vi-VN')} đ</td></tr>
                           {hasBattery && (
                             <tr>
                               <td>Vốn đầu tư Pin lưu trữ ban đầu ({results.batteryLifecycle.chemistry.shortName})</td>
-                              <td className="text-purple-700 font-bold">{results.totalBatteryCost.toLocaleString()} đ</td>
+                              <td className="text-purple-700 font-bold">{results.totalBatteryCost.toLocaleString('vi-VN')} đ</td>
                             </tr>
                           )}
                           <tr className="border-t-2 border-emerald-200">
                             <td className="font-black text-emerald-900 uppercase text-[10px]">Tổng mức đầu tư ban đầu</td>
                             <td className="text-right font-black text-red-600 tabular-nums">
-                              {results.totalInvestment.toLocaleString()} đ
+                              {results.totalInvestment.toLocaleString('vi-VN')} đ
                             </td>
                           </tr>
                           {hasBattery && includeBatteryReplacement && (
@@ -2392,17 +2538,18 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                               </td>
                             </tr>
                           )}
-                          <tr><td>Tiết kiệm tự dùng năm 1</td><td className="tabular-nums">{Math.round(results.selfUseSavingsYear).toLocaleString()} đ/năm</td></tr>
-                          <tr><td>Doanh thu bán điện dư năm 1 ({Math.round(results.exportedKwh).toLocaleString()} kWh)</td><td className="text-blue-700 font-semibold tabular-nums">{Math.round(results.surplusRevenueYear).toLocaleString()} đ/năm</td></tr>
-                          <tr><td className="font-bold text-slate-800">Tổng lợi ích dự kiến năm 1</td><td className="font-bold text-slate-900 tabular-nums">{Math.round(results.tienNam).toLocaleString()} đ/năm</td></tr>
-                          <tr><td>Thời gian hoàn vốn</td><td className="tabular-nums">{results.payback.toFixed(1)} năm</td></tr>
+                          <tr><td>Tiết kiệm tự dùng năm 1</td><td className="tabular-nums">{Math.round(results.selfUseSavingsYear).toLocaleString('vi-VN')} đ/năm</td></tr>
+                          <tr><td>Doanh thu bán điện dư năm 1 ({Math.round(results.exportedKwh).toLocaleString('vi-VN')} kWh)</td><td className="text-blue-700 font-semibold tabular-nums">{Math.round(results.surplusRevenueYear).toLocaleString('vi-VN')} đ/năm</td></tr>
+                          <tr><td className="font-bold text-slate-800">Tổng lợi ích dự kiến năm 1</td><td className="font-bold text-slate-900 tabular-nums">{Math.round(results.tienNam).toLocaleString('vi-VN')} đ/năm</td></tr>
+                          <tr><td>Thời gian hoàn vốn</td><td className="tabular-nums">{results.payback !== null ? `${results.payback.toFixed(1)} năm` : (results.totalInvestment <= 0 ? '— (chưa nhập vốn đầu tư)' : '> 25 năm (chưa hoàn vốn)')}</td></tr>
                           <tr>
                             <td>Lợi nhuận ròng 25 năm{hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0 ? ' (đã trừ thay pin)' : ''}</td>
-                            <td className="tabular-nums">{Math.round(results.netProfit25).toLocaleString()} đ</td>
+                            <td className="tabular-nums">{Math.round(results.netProfit25).toLocaleString('vi-VN')} đ</td>
                           </tr>
-                          <tr><td><span className="font-bold text-emerald-700">IRR (Lợi suất dự kiến)</span></td><td className="font-black text-emerald-700 tabular-nums">{results.irr.toFixed(1)}%/năm</td></tr>
+                          <tr><td><span className="font-bold text-emerald-700">IRR (Lợi suất dự kiến)</span></td><td className="font-black text-emerald-700 tabular-nums">{results.irr !== null ? `${results.irr.toFixed(1)}%/năm` : '—'}</td></tr>
                         </tbody>
                       </table>
+                      </div>
                     </div>
                   )}
 
@@ -2422,6 +2569,11 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                         {results.totalInvestment > 0 && results.exactPaybackYear !== null && (
                           <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-200 tabular-nums">
                             Hòa vốn thực tế: ~{results.exactPaybackYear.toFixed(1)} năm
+                          </span>
+                        )}
+                        {results.totalInvestment > 0 && results.exactPaybackYear === null && (
+                          <span className="bg-amber-50 text-amber-700 px-2 py-0.5 rounded-md border border-amber-200">
+                            Chưa hoàn vốn trong 25 năm
                           </span>
                         )}
                         {results.totalInvestment <= 0 && (
@@ -2472,7 +2624,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
             <div className="card">
               <div className="card-head">
                 <BarChart3 size={16} className="text-[--red]" />
-                <h3>Biểu đồ sản lượng & doanh thu</h3>
+                <h3>Biểu đồ sản lượng & lợi ích quy đổi</h3>
               </div>
               <div className="card-body">
                 <div className="h-64">
@@ -2480,8 +2632,9 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                 </div>
                 <div className="mt-4 flex justify-center gap-6 text-[11px] text-gray-700">
                   <div className="flex items-center gap-2"><div className="w-3 h-3 bg-[#1565c0] rounded-sm"></div> Sản lượng (kWh)</div>
-                  <div className="flex items-center gap-2"><div className="w-3 h-3 bg-[#f9a825] rounded-sm"></div> Doanh thu (nghìn đ)</div>
+                  <div className="flex items-center gap-2"><div className="w-3 h-3 bg-[#f9a825] rounded-sm"></div> Lợi ích quy đổi (nghìn đ)</div>
                 </div>
+                <p className="text-center text-[10px] text-slate-400 italic mt-2">Lợi ích quy đổi theo giá tự dùng + bán dư của từng tháng.</p>
               </div>
             </div>
 
@@ -2625,11 +2778,17 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   </div>
                 </div>
 
+                {aiUnavailable && (
+                  <div className="p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-[11px] text-amber-800 font-semibold">
+                    Tính năng AI cần máy chủ — liên hệ Zalo 0908923886.
+                  </div>
+                )}
+
                 {/* Analyze Button */}
                 <button
                   type="button"
                   onClick={handlePredictMaintenance}
-                  disabled={isForecastLoading}
+                  disabled={isForecastLoading || aiUnavailable}
                   className="btn btn-green w-full justify-center py-3 text-[12px] uppercase tracking-wider disabled:opacity-60"
                 >
                   {isForecastLoading ? (
@@ -2647,6 +2806,31 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-700 flex items-start gap-2">
                     <AlertTriangle size={15} className="flex-shrink-0 mt-0.5" />
                     <span>{forecastError}</span>
+                  </div>
+                )}
+
+                {localForecast && (
+                  <div className="space-y-3 pt-2 border-t border-slate-200">
+                    <div className={`p-4 rounded-xl border ${localForecast.status === 'CẦN CHÚ Ý' ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                      <div className="flex items-center gap-2 mb-2">
+                        <span className={`text-[10px] font-black px-2.5 py-1 rounded-md uppercase tracking-wider ${localForecast.status === 'CẦN CHÚ Ý' ? 'bg-amber-500 text-white' : 'bg-emerald-600 text-white'}`}>{localForecast.status}</span>
+                        <span className="text-[11px] font-bold text-slate-700">Ước tính sơ bộ tại máy của bạn (không dùng AI)</span>
+                      </div>
+                      {localForecast.reasons.length > 0 ? (
+                        <ul className="space-y-1 text-[11px] text-slate-700">
+                          {localForecast.reasons.map((r, i) => (<li key={i} className="flex items-start gap-2"><span className="text-amber-600 font-black">•</span>{r}</li>))}
+                        </ul>
+                      ) : (
+                        <p className="text-[11px] text-slate-700">Hiệu suất 3 tháng gần nhất và lịch vệ sinh/kiểm tra đều trong ngưỡng tốt.</p>
+                      )}
+                      <div className="mt-3">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-slate-600 mb-1">Checklist nên làm</div>
+                        <ul className="space-y-1 text-[11px] text-slate-700">
+                          {localForecast.checklist.map((c, i) => (<li key={i} className="flex items-start gap-2"><span className="text-emerald-600 font-black">✓</span>{c}</li>))}
+                        </ul>
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-slate-500 italic">Chỉ mang tính tham khảo — kết nối máy chủ AI để có dự báo chi tiết hơn.</p>
                   </div>
                 )}
 
@@ -2860,7 +3044,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                 <div className="flex-1 min-w-[140px]">
                   <h3 className="font-black text-slate-800">GIÁ ĐIỆN EVN 2026</h3>
                   <div className="text-[9px] text-slate-500 font-semibold">
-                    QĐ {EVN_2026_META.decision} ({EVN_2026_META.effectiveDate}) · TB {EVN_2026_META.avgRetailPrice.toLocaleString('vi-VN')} đ/kWh
+                    QĐ {EVN_2026_META.decision} ({EVN_2026_META.effectiveDate}) · TB {EVN_2026_META.avgRetailPrice.toLocaleString('vi-VN')} đ/kWh (chưa gồm VAT)
                   </div>
                 </div>
                 <div className="flex gap-1.5">
@@ -2875,14 +3059,19 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   <button 
                     type="button"
                     onClick={askAiForPrice}
-                    disabled={isAiLoading}
+                    disabled={isAiLoading || aiUnavailable}
                     className="text-[9px] bg-blue-50 text-blue-600 px-2 py-1 rounded-md font-bold hover:bg-blue-100 transition-colors disabled:opacity-50 border border-blue-200"
                   >
-                    {isAiLoading ? "ĐANG HỎI AI..." : "HỎI AI GIÁ MỚI"}
+                    {aiUnavailable ? "AI CHƯA KHẢ DỤNG" : isAiLoading ? "ĐANG HỎI AI..." : "HỎI AI GIÁ MỚI"}
                   </button>
                 </div>
               </div>
               <div className="card-body">
+                {aiUnavailable && (
+                  <div className="mb-3 p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-[11px] text-amber-800 font-semibold">
+                    Tính năng AI cần máy chủ — liên hệ Zalo 0908923886.
+                  </div>
+                )}
                 {/* VAT Selector */}
                 <div className="flex items-center justify-between gap-2 mb-3 bg-slate-50 px-2.5 py-2 rounded-xl border border-slate-200">
                   <span className="text-[10px] font-black text-slate-600 uppercase tracking-wide">Thuế suất VAT:</span>
@@ -2906,8 +3095,11 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
 
                 {aiPriceFeedback && (
                   <div className={`mb-3 p-2.5 rounded-xl border text-[11px] flex items-start justify-between gap-2 ${aiPriceFeedback.type === 'success' ? 'bg-blue-50 border-blue-200 text-blue-900' : 'bg-red-50 border-red-200 text-red-800'}`}>
-                    <span className="leading-snug"><strong>AI Gợi ý:</strong> {aiPriceFeedback.text}</span>
-                    <button type="button" onClick={() => setAiPriceFeedback(null)} className="flex-shrink-0 opacity-70 hover:opacity-100">
+                    <span className="leading-snug"><strong>{aiPriceFeedback.type === 'error' ? 'Lỗi:' : 'AI Gợi ý:'}</strong> {aiPriceFeedback.text}</span>
+                    {aiPriceFeedback.type === 'success' && aiSuggestedPrice !== null && (
+                      <button type="button" onClick={() => { setSelectedBasePrice(null); setElecPrice(aiSuggestedPrice); setAiPriceFeedback({ text: `Đã áp dụng giá ${aiSuggestedPrice.toLocaleString('vi-VN')} đ/kWh.`, type: 'success' }); setAiSuggestedPrice(null); }} className="flex-shrink-0 px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-black hover:bg-emerald-700 whitespace-nowrap">Áp dụng giá này</button>
+                    )}
+                    <button type="button" onClick={() => { setAiPriceFeedback(null); setAiSuggestedPrice(null); }} className="flex-shrink-0 opacity-70 hover:opacity-100">
                       <X size={13} />
                     </button>
                   </div>
@@ -2920,7 +3112,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                       type="button"
                       onClick={() => {
                         setPriceTab(idx);
-                        const basePrices = [2894, 1814, 3108, 2030];
+                        const basePrices = [2894, 1814, 2829, 2030]; // Kinh doanh: BT kinh doanh khác, trên 1 kV (QĐ 2892)
                         selectTariffBasePrice(basePrices[idx]);
                       }}
                       className={`flex-1 py-2 rounded-lg text-[10px] font-black transition-all ${priceTab === idx ? 'bg-white shadow-md text-emerald-600 border border-emerald-100' : 'text-slate-500 hover:text-slate-700'}`}
@@ -2967,6 +3159,9 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
 
                 {priceTab === 1 && (
                   <div className="max-h-64 overflow-y-auto pr-1">
+                    <div className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-2.5 py-1.5 mb-2 font-semibold">
+                      {vatRate > 0 ? `Đã gồm ${Math.round(vatRate * 100)}% VAT` : 'Đơn giá chưa gồm VAT'}
+                    </div>
                     <div className="text-[9px] text-slate-500 mb-2 italic bg-slate-50 p-2 rounded border border-slate-200">
                       * Giờ cao điểm: 09:30-11:30, 17:00-20:00 (T2-T7).<br />
                       * Giờ thấp điểm: 22:00-04:00 (Hàng ngày).<br />
@@ -3011,16 +3206,23 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
 
                 {priceTab === 2 && (
                   <div className="max-h-64 overflow-y-auto pr-1">
+                    <div className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-2.5 py-1.5 mb-2 font-semibold">
+                      {vatRate > 0 ? `Đã gồm ${Math.round(vatRate * 100)}% VAT` : 'Đơn giá chưa gồm VAT'}
+                    </div>
                     <div className="text-[9px] text-slate-500 mb-2 italic bg-slate-50 p-2 rounded border border-slate-200">
                       * Giờ cao điểm: 09:30-11:30, 17:00-20:00 (T2-T7).<br />
                       * Giờ thấp điểm: 22:00-04:00 (Hàng ngày).<br />
-                      * Giờ bình thường: Các khung giờ còn lại & Chủ Nhật.
+                      * Giờ bình thường: Các khung giờ còn lại & Chủ Nhật.<br />
+                      * QĐ 2892 chia nhóm Kinh doanh thành 3 nhóm: Lưu trú du lịch, Sạc xe điện, Kinh doanh khác.
                     </div>
                     <table className="ptab mb-4">
                       <thead><tr><th>Cấp ĐA</th><th>Khung Giờ</th><th className="text-right">đ/kWh</th></tr></thead>
                       <tbody>
-                        {BUSINESS_TARIFFS_2026.map(row => (
-                          <React.Fragment key={row.voltageLabel}>
+                        {BUSINESS_TARIFFS_2026.map((row, idx) => (
+                          <React.Fragment key={`${row.groupLabel}-${row.voltageLabel}`}>
+                            {(idx === 0 || BUSINESS_TARIFFS_2026[idx - 1].groupLabel !== row.groupLabel) && (
+                              <tr className="bg-emerald-50 font-black"><td colSpan={3}>{row.groupLabel}</td></tr>
+                            )}
                             <tr className="bg-slate-50 font-bold"><td colSpan={3}>{row.voltageLabel}</td></tr>
                             <tr
                               className={`cursor-pointer hover:bg-emerald-50 ${selectedBasePrice === row.normal ? 'bg-emerald-50 font-black text-emerald-700' : ''}`}
@@ -3054,6 +3256,10 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                 )}
 
                 {priceTab === 3 && (
+                  <>
+                    <div className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-2.5 py-1.5 mb-2 font-semibold">
+                      {vatRate > 0 ? `Đã gồm ${Math.round(vatRate * 100)}% VAT` : 'Đơn giá chưa gồm VAT'}
+                    </div>
                   <table className="ptab mb-4">
                     <thead><tr><th>Đối tượng</th><th>Cấp ĐA</th><th className="text-right">đ/kWh</th></tr></thead>
                     <tbody>
@@ -3074,6 +3280,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                       })}
                     </tbody>
                   </table>
+                  </>
                 )}
 
                 <div className="fg mt-4 p-4 bg-emerald-50-50 rounded-2xl border-2 border-emerald-100 shadow-inner">
@@ -3096,6 +3303,9 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                     <span className="ml-auto text-[11px] font-black text-emerald-400">VNĐ/kWh</span>
                   </div>
                 </div>
+                {getSelectedTariffLabel() && (
+                  <p className="text-[10px] text-emerald-700 font-semibold mt-2">Đã chọn: {getSelectedTariffLabel()}</p>
+                )}
                 <p className="text-[9px] text-slate-400 italic mt-2">* Click vào các dòng trong bảng để chọn nhanh giá điện theo QĐ {EVN_2026_META.decision}.</p>
               </div>
             </div>
@@ -3110,13 +3320,16 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                 <div className="mb-4">
                   <div className="flex justify-between items-end mb-2">
                     <label className="text-[12px] font-medium">Hệ số PR: <span className="text-red-600 font-bold">{(pr * 100).toFixed(0)}%</span></label>
-                    <span className="text-[10px] px-2 py-0.5 bg-orange-100 text-orange-700 rounded-full font-bold">Tiêu chuẩn</span>
+                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${pr < 0.75 ? 'bg-slate-100 text-slate-600' : pr <= 0.85 ? 'bg-orange-100 text-orange-700' : 'bg-emerald-100 text-emerald-700'}`}>{pr < 0.75 ? 'Cũ/Bụi' : pr <= 0.85 ? 'Tiêu chuẩn' : 'Mới/Sạch'}</span>
                   </div>
                   <input type="range" min="0.7" max="0.9" step="0.01" value={pr} onChange={e => setPr(Number(e.target.value))} className="w-full accent-red-600 h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer" />
                   <div className="flex justify-between text-[9px] text-gray-400 mt-1">
                     <span>Cũ/Bụi (70%)</span>
                     <span>Mới/Sạch (90%)</span>
                   </div>
+                  <p className="text-[10px] text-slate-500 leading-snug mt-2">
+                    PR đã bao gồm toàn bộ suy hao (cáp, bụi, inverter, nhiệt). Các thông số dưới đây chỉ dùng tham khảo khi ước tính PR.
+                  </p>
                 </div>
                 <div className="space-y-3">
                   <div className="fg">
@@ -3175,6 +3388,9 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
           roofUsage={roofUsage}
           degradation={degradation}
           priceIncrease={priceIncrease}
+          selfConsumptionRate={selfConsumptionRate}
+          surplusPolicy={surplusPolicy}
+          surplusSellPrice={surplusSellPrice}
           currentMainConfig={{
             label: 'Cấu hình A (Từ máy tính)',
             panelBrand: panelBrand === 'other' ? 'jinko' : panelBrand,
@@ -3197,9 +3413,6 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
   </main>
 
       {/* Footer */}
-      <div className="vc-bar">
-        <span className="vc-online"></span>Đang online: <span>{Math.floor(Math.random() * 8) + 1}</span> người &nbsp;|&nbsp; Tổng lượt truy cập: <span>{visitorCount.toLocaleString('vi-VN')}</span>
-      </div>
       <footer className="bg-[--gray-900] py-12 px-4 border-t border-neutral-800">
         <div className="max-w-6xl mx-auto text-center">
           <div className="flex flex-col items-center mb-5">
@@ -3275,6 +3488,9 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
             </div>
 
             <div className="ai-chat-body">
+              {aiUnavailable && (
+                <div className="ai-msg ai-msg-bot">Tính năng AI cần máy chủ nên tạm thời không trả lời được. Bạn có thể chat với tư vấn viên qua Zalo bên dưới nhé!</div>
+              )}
               {chatMessages.map((msg, i) => (
                 <div key={i} className={`ai-msg ${msg.role === 'user' ? 'ai-msg-user' : 'ai-msg-bot'}`}>
                   {msg.text}
@@ -3302,7 +3518,8 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
             <div className="ai-chat-footer">
               <input 
                 type="text" 
-                placeholder="Nhập câu hỏi của bạn..."
+                placeholder={aiUnavailable ? "Tính năng AI cần máy chủ — liên hệ Zalo 0908923886" : "Nhập câu hỏi của bạn..."}
+                disabled={aiUnavailable}
                 className="flex-1 bg-slate-100 border-none rounded-xl px-4 py-2 text-xs focus:ring-2 focus:ring-emerald-500 outline-none"
                 value={chatInput}
                 onChange={e => setChatInput(e.target.value)}
@@ -3310,7 +3527,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
               />
               <button 
                 onClick={handleSendChatMessage}
-                disabled={isChatLoading || !chatInput.trim()}
+                disabled={isChatLoading || aiUnavailable || !chatInput.trim()}
                 className="w-10 h-10 bg-emerald-600 text-white rounded-xl flex items-center justify-center hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 <Send size={18} />

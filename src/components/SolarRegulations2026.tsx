@@ -1,6 +1,6 @@
 import React from 'react';
 import { ShieldCheck, FileText, Zap, AlertCircle, CheckCircle2, ArrowUpRight, Scale } from 'lucide-react';
-import { EVN_2026_META, DEFAULT_SURPLUS_BUYBACK_PRICE } from '../data/evn2026';
+import { EVN_2026_META, DEFAULT_SURPLUS_BUYBACK_PRICE, SURPLUS_PRICE_SOURCE } from '../data/evn2026';
 
 export default function SolarRegulations2026() {
   const procedureRows = [
@@ -86,7 +86,7 @@ export default function SolarRegulations2026() {
             Cơ chế giá FIT cố định 20 năm đã kết thúc. Giá mua sản lượng điện dư được xác định theo <strong>giá điện năng thị trường bình quân năm trước liền kề</strong> do NSMO công bố.
           </p>
           <div className="text-[11px] text-blue-800 font-semibold bg-white/80 rounded-lg p-2 border border-blue-100">
-            Mức tham chiếu hiện hành: ~<strong>{DEFAULT_SURPLUS_BUYBACK_PRICE.toLocaleString('vi-VN')} đ/kWh</strong> (chưa VAT), không vượt trần khung giá điện mặt trời mặt đất.
+            Mức tham chiếu hiện hành: ~<strong>{DEFAULT_SURPLUS_BUYBACK_PRICE.toLocaleString('vi-VN')} đ/kWh</strong> (chưa VAT) — {SURPLUS_PRICE_SOURCE}.
           </div>
         </div>
 
@@ -118,7 +118,7 @@ export default function SolarRegulations2026() {
             </li>
             <li className="flex items-start gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5 flex-shrink-0"></span>
-              <span>Biểu giá sinh hoạt rút gọn từ 6 bậc xuống <strong>5 bậc</strong>: 1.901 (0–100 kWh), 2.289 (101–200), 2.894 (201–400), 3.456 (401–700) và 3.844 đ/kWh (&gt;700 kWh).</span>
+              <span>Biểu giá sinh hoạt rút gọn từ 6 bậc xuống <strong>5 bậc</strong>: 1.901 (0–100 kWh), 2.289 (101–200), 2.894 (201–400), 3.456 (401–700) và 3.844 đ/kWh (&gt;700 kWh) (chưa gồm VAT).</span>
             </li>
             <li className="flex items-start gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5 flex-shrink-0"></span>
@@ -126,7 +126,7 @@ export default function SolarRegulations2026() {
             </li>
             <li className="flex items-start gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5 flex-shrink-0"></span>
-              <span>Nhóm Sản xuất (4 cấp điện áp) & Kinh doanh (3 cấp điện áp) áp dụng biểu 3 khung giờ (Bình thường, Cao điểm, Thấp điểm).</span>
+              <span>Nhóm Sản xuất (4 cấp điện áp) & Kinh doanh (3 nhóm × 2 cấp điện áp) áp dụng biểu 3 khung giờ (Bình thường, Cao điểm, Thấp điểm).</span>
             </li>
           </ul>
         </div>
@@ -139,7 +139,7 @@ export default function SolarRegulations2026() {
           <ul className="space-y-2 text-[12px] text-slate-700">
             <li className="flex items-start gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-500 mt-1.5 flex-shrink-0"></span>
-              <span>Chênh lệch giá mua lưới (2.289 – 5.422 đ/kWh) cao gấp <strong>3 – 6 lần</strong> giá bán điện dư (~844,8 đ/kWh) → <strong>ưu tiên tự tiêu thụ ban ngày</strong> là sinh lời cao nhất.</span>
+              <span>Chênh lệch giá mua lưới (2.289 đ/kWh sinh hoạt bậc 2 – 5.313 đ/kWh cao điểm kinh doanh khác hạ áp) cao gấp <strong>~2,7 – 6,3 lần</strong> giá bán điện dư (~844,8 đ/kWh) → <strong>ưu tiên tự tiêu thụ ban ngày</strong> là sinh lời cao nhất.</span>
             </li>
             <li className="flex items-start gap-2">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-500 mt-1.5 flex-shrink-0"></span>
