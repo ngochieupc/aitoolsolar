@@ -25,6 +25,13 @@ import {
 } from './data/evn2026';
 import SystemComparison from './components/SystemComparison';
 import SolarRegulations2026 from './components/SolarRegulations2026';
+import BatteryLifecycleSection from './components/BatteryLifecycleSection';
+import {
+  BatteryChemistryId,
+  DischargeProfileId,
+  calculateBatteryLifecycle,
+  getChemistrySpec,
+} from './data/batteryLifecycle';
 
 ChartJS.register(
   CategoryScale, LinearScale, BarElement, PointElement, LineElement, 
@@ -88,6 +95,11 @@ export default function App() {
   const [batteryCostPerKwh, setBatteryCostPerKwh] = useState<number>(5.5); // Triệu VNĐ/kWh
   const [batteryCRate, setBatteryCRate] = useState<number>(0.5); // C-rate (0.5C, 1C)
   const [nightConsumption, setNightConsumption] = useState<number>(40); // % điện dùng ban đêm
+  const [batteryChemistry, setBatteryChemistry] = useState<BatteryChemistryId>('lfp');
+  const [dischargeProfile, setDischargeProfile] = useState<DischargeProfileId>('evening_only');
+  const [customCyclesPerDay, setCustomCyclesPerDay] = useState<number>(1.0);
+  const [includeBatteryReplacement, setIncludeBatteryReplacement] = useState<boolean>(true);
+  const [batteryPriceTrend, setBatteryPriceTrend] = useState<number>(-2);
 
   const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
   const [isAiLoading, setIsAiLoading] = useState(false);
@@ -297,9 +309,10 @@ export default function App() {
 
   useEffect(() => {
     // Visitor counter simulation
-    const base = parseInt(localStorage.getItem("vs_total") || "0");
+    const base = parseInt(localStorage.getItem("nhpc_solar_total") || localStorage.getItem("vs_total") || "0");
     const newCount = base === 0 ? Math.floor(Math.random() * 3500) + 1200 : base + 1;
-    localStorage.setItem("vs_total", newCount.toString());
+    localStorage.setItem("nhpc_solar_total", newCount.toString());
+    localStorage.removeItem("vs_total");
     setVisitorCount(newCount);
 
     // Initial Weather fetch
@@ -543,61 +556,105 @@ export default function App() {
     const surplusRevenueYear = exportedKwh * Math.max(0, surplusSellPrice);
     const tienNam = selfUseSavingsYear + surplusRevenueYear;
 
+    const batteryLifecycle = calculateBatteryLifecycle({
+      chemistryId: batteryChemistry,
+      dischargeProfileId: dischargeProfile,
+      batteryCapacity,
+      batteryDod,
+      batteryEfficiency,
+      batteryCRate,
+      batteryCostPerKwh,
+      tempAvg,
+      dailyKwhBattery,
+      customCyclesPerDay,
+      batteryPriceTrend,
+    });
+
+    const replacementCostMap = new Map<number, number>();
+    if (hasBattery && includeBatteryReplacement) {
+      batteryLifecycle.replacementEvents.forEach(ev => {
+        replacementCostMap.set(ev.year, (replacementCostMap.get(ev.year) || 0) + ev.costVnd);
+      });
+    }
+
     // Financial
     const totalInvestment = (investment * 1e6) + totalBatteryCost;
     const effectiveYearlySavings = tienNam;
     
     let total25 = 0;
+    let totalBatteryReplacementCost25 = 0;
     let tn = effectiveYearlySavings;
     let gp = 1;
     const yearlyCashFlow: {
       year: number;
       annualSavings: number;
+      batteryReplacementCost: number;
+      netAnnualCashFlow: number;
       cumulativeSavings: number;
       cumulativeProfit: number;
+      cumulativeProfitNoReplace: number;
     }[] = [
       {
         year: 0,
         annualSavings: 0,
+        batteryReplacementCost: 0,
+        netAnnualCashFlow: -totalInvestment,
         cumulativeSavings: 0,
         cumulativeProfit: -totalInvestment,
+        cumulativeProfitNoReplace: -totalInvestment,
       }
     ];
     let exactPaybackYear: number | null = totalInvestment <= 0 ? 0 : null;
 
     for (let i = 1; i <= 25; i++) {
       const annualSavings = tn * gp;
+      const batteryReplacementCost = replacementCostMap.get(i) || 0;
+      const netAnnualCashFlow = annualSavings - batteryReplacementCost;
       const prevCumProfit = yearlyCashFlow[i - 1].cumulativeProfit;
-      total25 += annualSavings;
-      const cumulativeProfit = total25 - totalInvestment;
 
-      if (exactPaybackYear === null && cumulativeProfit >= 0 && annualSavings > 0) {
-        const fraction = Math.abs(prevCumProfit) / annualSavings;
+      total25 += annualSavings;
+      totalBatteryReplacementCost25 += batteryReplacementCost;
+
+      const cumulativeProfitNoReplace = total25 - totalInvestment;
+      const cumulativeProfit = cumulativeProfitNoReplace - totalBatteryReplacementCost25;
+
+      if (exactPaybackYear === null && cumulativeProfit >= 0 && netAnnualCashFlow > 0) {
+        const fraction = Math.abs(prevCumProfit) / netAnnualCashFlow;
         exactPaybackYear = (i - 1) + fraction;
       }
 
       yearlyCashFlow.push({
         year: i,
         annualSavings,
+        batteryReplacementCost,
+        netAnnualCashFlow,
         cumulativeSavings: total25,
         cumulativeProfit,
+        cumulativeProfitNoReplace,
       });
 
       gp *= (1 + priceIncrease / 100);
       tn *= (1 - degradation / 100);
     }
-    const payback = effectiveYearlySavings > 0 ? (totalInvestment / effectiveYearlySavings) : 0;
-    const irr = totalInvestment > 0 ? ((total25 - totalInvestment) / totalInvestment / 25 * 100) : 0;
+    const netProfitWithoutReplacement25 = total25 - totalInvestment;
+    const netProfit25 = netProfitWithoutReplacement25 - totalBatteryReplacementCost25;
+    const payback = exactPaybackYear !== null
+      ? exactPaybackYear
+      : (effectiveYearlySavings > 0 ? (totalInvestment / effectiveYearlySavings) : 0);
+    const irr = totalInvestment > 0 ? (netProfit25 / totalInvestment / 25 * 100) : 0;
 
     return {
       csLapDat, csDinh, slNgay, slNam, tienNam, co2, yield_val, dcac,
-      total25, payback, irr, totalInvestment, exactPaybackYear, yearlyCashFlow,
+      total25, netProfit25, netProfitWithoutReplacement25,
+      totalBatteryReplacementCost25,
+      payback, irr, totalInvestment, exactPaybackYear, yearlyCashFlow,
       usableBatteryCapacity, dailyKwhBattery, yearlyKwhBattery, totalBatteryCost, batteryMaxPower,
+      batteryLifecycle,
       selfConsumedDirectKwh, totalSelfUsedKwh, actualSelfUsePercent,
       exportedKwh, curtailedKwh, selfUseSavingsYear, surplusRevenueYear,
       maxExportPercent: policyPreset.maxExportPercent,
     };
-  }, [panelQty, panelWp, pr, lossCable, lossDust, invEff, tempAvg, panelTC, sunHours, elecPrice, investment, degradation, priceIncrease, invKw, invQty, hasBattery, batteryCapacity, batteryDod, batteryEfficiency, batteryCostPerKwh, nightConsumption, batteryCRate, selfConsumptionRate, surplusPolicy, surplusSellPrice]);
+  }, [panelQty, panelWp, pr, lossCable, lossDust, invEff, tempAvg, panelTC, sunHours, elecPrice, investment, degradation, priceIncrease, invKw, invQty, hasBattery, batteryCapacity, batteryDod, batteryEfficiency, batteryCostPerKwh, nightConsumption, batteryCRate, batteryChemistry, dischargeProfile, customCyclesPerDay, includeBatteryReplacement, batteryPriceTrend, selfConsumptionRate, surplusPolicy, surplusSellPrice]);
 
   // --- Chart Data ---
   const chartData = useMemo(() => {
@@ -650,42 +707,65 @@ export default function App() {
   const profitChartData: ChartData<'line'> = useMemo(() => {
     const labels = results.yearlyCashFlow.map(d => `Năm ${d.year}`);
     const profitMillions = results.yearlyCashFlow.map(d => Number((d.cumulativeProfit / 1e6).toFixed(2)));
-    const pointColors = results.yearlyCashFlow.map(d => d.cumulativeProfit >= 0 ? '#059669' : '#ef4444');
+    const pointColors = results.yearlyCashFlow.map(d =>
+      d.batteryReplacementCost > 0 ? '#7c3aed' : d.cumulativeProfit >= 0 ? '#059669' : '#ef4444'
+    );
+    const hasReplacementComparison =
+      hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0;
 
-    return {
-      labels,
-      datasets: [
-        {
-          label: 'Lợi nhuận tích lũy (triệu đ)',
-          data: profitMillions,
-          borderColor: '#059669',
-          backgroundColor: 'rgba(16, 185, 129, 0.14)',
-          pointBackgroundColor: pointColors,
-          pointBorderColor: '#ffffff',
-          pointBorderWidth: 1.5,
-          pointRadius: (ctx) => (ctx.dataIndex === 0 || ctx.dataIndex === 25 || ctx.dataIndex % 5 === 0) ? 4 : 2,
-          pointHoverRadius: 6,
-          borderWidth: 2.5,
-          tension: 0.25,
-          fill: {
-            target: 'origin',
-            above: 'rgba(16, 185, 129, 0.14)',
-            below: 'rgba(239, 68, 68, 0.12)',
-          },
+    const datasets: ChartData<'line'>['datasets'] = [
+      {
+        label: hasReplacementComparison
+          ? 'Lợi nhuận tích lũy thực tế (sau thay pin)'
+          : 'Lợi nhuận tích lũy (triệu đ)',
+        data: profitMillions,
+        borderColor: '#059669',
+        backgroundColor: 'rgba(16, 185, 129, 0.14)',
+        pointBackgroundColor: pointColors,
+        pointBorderColor: '#ffffff',
+        pointBorderWidth: 1.5,
+        pointRadius: (ctx) => {
+          const row = results.yearlyCashFlow[ctx.dataIndex];
+          if (row && row.batteryReplacementCost > 0) return 6;
+          return (ctx.dataIndex === 0 || ctx.dataIndex === 25 || ctx.dataIndex % 5 === 0) ? 4 : 2;
         },
-        {
-          label: 'Mốc hòa vốn (0 đ)',
-          data: results.yearlyCashFlow.map(() => 0),
-          borderColor: 'rgba(100, 116, 139, 0.5)',
-          borderWidth: 1.5,
-          borderDash: [6, 4],
-          pointRadius: 0,
-          pointHoverRadius: 0,
-          fill: false,
-        }
-      ],
-    };
-  }, [results.yearlyCashFlow]);
+        pointHoverRadius: 7,
+        borderWidth: 2.5,
+        tension: 0.25,
+        fill: {
+          target: 'origin',
+          above: 'rgba(16, 185, 129, 0.14)',
+          below: 'rgba(239, 68, 68, 0.12)',
+        },
+      },
+      {
+        label: 'Mốc hòa vốn (0 đ)',
+        data: results.yearlyCashFlow.map(() => 0),
+        borderColor: 'rgba(100, 116, 139, 0.5)',
+        borderWidth: 1.5,
+        borderDash: [6, 4],
+        pointRadius: 0,
+        pointHoverRadius: 0,
+        fill: false,
+      },
+    ];
+
+    if (hasReplacementComparison) {
+      datasets.push({
+        label: 'Chưa trừ thay pin (tham chiếu)',
+        data: results.yearlyCashFlow.map(d => Number((d.cumulativeProfitNoReplace / 1e6).toFixed(2))),
+        borderColor: 'rgba(124, 58, 237, 0.45)',
+        borderWidth: 1.5,
+        borderDash: [4, 4],
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        tension: 0.25,
+        fill: false,
+      });
+    }
+
+    return { labels, datasets };
+  }, [results.yearlyCashFlow, results.totalBatteryReplacementCost25, hasBattery, includeBatteryReplacement]);
 
   const ENV_LABELS: Record<'urban' | 'industrial' | 'coastal' | 'rural', string> = {
     urban: 'Đô thị / Bụi giao thông trung bình',
@@ -895,7 +975,7 @@ export default function App() {
     plugins: {
       legend: { display: false },
       tooltip: {
-        filter: (item) => item.datasetIndex === 0,
+        filter: (item) => item.datasetIndex !== 1,
         backgroundColor: 'rgba(15, 23, 42, 0.92)',
         titleFont: { size: 12, weight: 'bold' },
         bodyFont: { size: 11 },
@@ -909,13 +989,21 @@ export default function App() {
           label: (ctx) => {
             const row = results.yearlyCashFlow[ctx.dataIndex];
             if (!row) return '';
+            if (ctx.datasetIndex === 2) {
+              return `Tham chiếu chưa trừ thay pin: +${Math.round(row.cumulativeProfitNoReplace).toLocaleString('vi-VN')} đ (${(row.cumulativeProfitNoReplace / 1e6).toFixed(1)} tr)`;
+            }
             const sign = row.cumulativeProfit >= 0 ? '+' : '';
             return `Lợi nhuận tích lũy: ${sign}${Math.round(row.cumulativeProfit).toLocaleString('vi-VN')} đ (${(row.cumulativeProfit / 1e6).toFixed(1)} triệu)`;
           },
           afterLabel: (ctx) => {
+            if (ctx.datasetIndex !== 0) return '';
             const row = results.yearlyCashFlow[ctx.dataIndex];
             if (!row || row.year === 0) return '';
-            return `Tiết kiệm năm ${row.year}: ${Math.round(row.annualSavings).toLocaleString('vi-VN')} đ`;
+            const lines = [`Tiết kiệm năm ${row.year}: ${Math.round(row.annualSavings).toLocaleString('vi-VN')} đ`];
+            if (row.batteryReplacementCost > 0) {
+              lines.push(`Thay thế pin lưu trữ: -${Math.round(row.batteryReplacementCost).toLocaleString('vi-VN')} đ`);
+            }
+            return lines;
           }
         }
       }
@@ -943,13 +1031,17 @@ export default function App() {
   }), [results.yearlyCashFlow]);
 
   const getResultSummary = () => {
+    const lc = results.batteryLifecycle;
+    const batterySection = hasBattery
+      ? `\nLưu trữ BESS       : ${batteryCapacity} kWh (${lc.chemistry.shortName} · ${lc.profile.shortName} · ${lc.annualCycles} chu kỳ/năm)\nDự báo thay pin    : ~${lc.estimatedLifeYears.toFixed(1)} năm/lần (${lc.replacementCount25y > 0 ? `Mốc Năm ${lc.replacementYears.join(', ')}` : 'Không cần thay trong 25 năm'})`
+      : '';
     return `NGOCHIEUPC SOLAR — KẾT QUẢ TÍNH TOÁN HỆ THỐNG ĐIỆN MẶT TRỜI
 =======================================================
 Khu vực     : ${province.ten}
 Số tấm PIN  : ${panelQty} tấm × ${panelWp} Wp
 Tấm pin     : ${panelBrand.toUpperCase()} / ${panelModel || panelManual || '—'}
 Inverter    : ${invBrand.toUpperCase()} / ${invModel || invManual || '—'}
-Hệ số PR    : ${(pr * 100).toFixed(0)}%
+Hệ số PR    : ${(pr * 100).toFixed(0)}%${batterySection}
 -------------------------------------------------------
 Công suất lắp đặt   : ${results.csLapDat.toFixed(2)} kWp
 Công suất đỉnh (AC) : ${results.csDinh.toFixed(2)} kWp
@@ -959,7 +1051,7 @@ Specific Yield      : ${results.yield_val} kWh/kWp/năm
 -------------------------------------------------------
 Giá điện (VAT ${Math.round(vatRate * 100)}%)  : ${elecPrice.toLocaleString()} đ/kWh | Giá bán dư: ${surplusSellPrice.toLocaleString('vi-VN')} đ/kWh
 Tiết kiệm / tháng   : ${Math.round(results.tienNam / 12).toLocaleString()} đồng
-Tổng lợi ích / năm  : ${Math.round(results.tienNam).toLocaleString()} đồng (Tự dùng ${Math.round(results.selfUseSavingsYear).toLocaleString()} đ + Bán dư ${Math.round(results.surplusRevenueYear).toLocaleString()} đ)
+Tổng lợi ích / năm  : ${Math.round(results.tienNam).toLocaleString()} đồng (Tự dùng ${Math.round(results.selfUseSavingsYear).toLocaleString()} đ + Bán dư ${Math.round(results.surplusRevenueYear).toLocaleString()} đ)${hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0 ? `\nChi phí thay pin 25N: -${Math.round(results.totalBatteryReplacementCost25).toLocaleString()} đồng\nLợi nhuận ròng 25N  : ${Math.round(results.netProfit25).toLocaleString()} đồng` : ''}
 Giảm phát thải CO₂  : ${results.co2.toFixed(2)} tấn/năm
 -------------------------------------------------------
 NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
@@ -2055,6 +2147,41 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                     </div>
                   </div>
                 </div>
+
+                {/* Cycle Life & Replacement Forecast Section */}
+                <BatteryLifecycleSection
+                  hasBattery={hasBattery}
+                  batteryChemistry={batteryChemistry}
+                  onChangeChemistry={(id) => {
+                    setBatteryChemistry(id);
+                    const spec = getChemistrySpec(id);
+                    setBatteryDod(spec.recommendedDod);
+                    setBatteryEfficiency(spec.typicalEfficiency);
+                    setBatteryCostPerKwh(spec.typicalCostPerKwh);
+                  }}
+                  dischargeProfile={dischargeProfile}
+                  onChangeDischargeProfile={(id, recDod, recCRate) => {
+                    setDischargeProfile(id);
+                    if (recDod !== undefined) setBatteryDod(recDod);
+                    if (recCRate !== undefined) setBatteryCRate(recCRate);
+                  }}
+                  customCyclesPerDay={customCyclesPerDay}
+                  onChangeCustomCyclesPerDay={setCustomCyclesPerDay}
+                  batteryCapacity={batteryCapacity}
+                  batteryDod={batteryDod}
+                  batteryEfficiency={batteryEfficiency}
+                  batteryCRate={batteryCRate}
+                  batteryCostPerKwh={batteryCostPerKwh}
+                  tempAvg={tempAvg}
+                  dailyKwhBattery={results.dailyKwhBattery}
+                  includeBatteryReplacement={includeBatteryReplacement}
+                  onToggleIncludeReplacement={setIncludeBatteryReplacement}
+                  batteryPriceTrend={batteryPriceTrend}
+                  onChangeBatteryPriceTrend={setBatteryPriceTrend}
+                  lifecycle={results.batteryLifecycle}
+                  netProfitWithoutReplacement25y={results.netProfitWithoutReplacement25}
+                  netProfitWithReplacement25y={results.netProfit25}
+                />
               </div>
             </div>
 
@@ -2237,20 +2364,43 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                         <tbody>
                           <tr><td>Vốn đầu tư thiết bị Solar</td><td>{(investment * 1e6).toLocaleString()} đ</td></tr>
                           {hasBattery && (
-                            <tr><td>Vốn đầu tư Pin lưu trữ</td><td className="text-purple-700 font-bold">{results.totalBatteryCost.toLocaleString()} đ</td></tr>
+                            <tr>
+                              <td>Vốn đầu tư Pin lưu trữ ban đầu ({results.batteryLifecycle.chemistry.shortName})</td>
+                              <td className="text-purple-700 font-bold">{results.totalBatteryCost.toLocaleString()} đ</td>
+                            </tr>
                           )}
                           <tr className="border-t-2 border-emerald-200">
-                            <td className="font-black text-emerald-900 uppercase text-[10px]">Tổng mức đầu tư</td>
-                            <td className="text-right font-black text-red-600">
+                            <td className="font-black text-emerald-900 uppercase text-[10px]">Tổng mức đầu tư ban đầu</td>
+                            <td className="text-right font-black text-red-600 tabular-nums">
                               {results.totalInvestment.toLocaleString()} đ
                             </td>
                           </tr>
-                          <tr><td>Tiết kiệm tự dùng năm 1</td><td>{Math.round(results.selfUseSavingsYear).toLocaleString()} đ/năm</td></tr>
-                          <tr><td>Doanh thu bán điện dư năm 1 ({Math.round(results.exportedKwh).toLocaleString()} kWh)</td><td className="text-blue-700 font-semibold">{Math.round(results.surplusRevenueYear).toLocaleString()} đ/năm</td></tr>
-                          <tr><td className="font-bold text-slate-800">Tổng lợi ích dự kiến năm 1</td><td className="font-bold text-slate-900">{Math.round(results.tienNam).toLocaleString()} đ/năm</td></tr>
-                          <tr><td>Thời gian hoàn vốn</td><td>{results.payback.toFixed(1)} năm</td></tr>
-                          <tr><td>Lợi nhuận ròng 25 năm</td><td>{Math.round(results.total25 - results.totalInvestment).toLocaleString()} đ</td></tr>
-                          <tr><td><span className="font-bold text-emerald-700">IRR (Lợi suất dự kiến)</span></td><td className="font-black text-emerald-700">{results.irr.toFixed(1)}%/năm</td></tr>
+                          {hasBattery && includeBatteryReplacement && (
+                            <tr>
+                              <td>
+                                Dự phòng thay Pin 25 năm{' '}
+                                <span className="text-[10px] text-slate-500">
+                                  ({results.batteryLifecycle.replacementCount25y > 0
+                                    ? `${results.batteryLifecycle.replacementCount25y} lần · Năm ${results.batteryLifecycle.replacementYears.join(', ')}`
+                                    : `Bền ~${results.batteryLifecycle.estimatedLifeYears.toFixed(1)} năm`})
+                                </span>
+                              </td>
+                              <td className="text-purple-700 font-bold tabular-nums">
+                                {results.totalBatteryReplacementCost25 > 0
+                                  ? `-${Math.round(results.totalBatteryReplacementCost25).toLocaleString('vi-VN')} đ`
+                                  : '0 đ'}
+                              </td>
+                            </tr>
+                          )}
+                          <tr><td>Tiết kiệm tự dùng năm 1</td><td className="tabular-nums">{Math.round(results.selfUseSavingsYear).toLocaleString()} đ/năm</td></tr>
+                          <tr><td>Doanh thu bán điện dư năm 1 ({Math.round(results.exportedKwh).toLocaleString()} kWh)</td><td className="text-blue-700 font-semibold tabular-nums">{Math.round(results.surplusRevenueYear).toLocaleString()} đ/năm</td></tr>
+                          <tr><td className="font-bold text-slate-800">Tổng lợi ích dự kiến năm 1</td><td className="font-bold text-slate-900 tabular-nums">{Math.round(results.tienNam).toLocaleString()} đ/năm</td></tr>
+                          <tr><td>Thời gian hoàn vốn</td><td className="tabular-nums">{results.payback.toFixed(1)} năm</td></tr>
+                          <tr>
+                            <td>Lợi nhuận ròng 25 năm{hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0 ? ' (đã trừ thay pin)' : ''}</td>
+                            <td className="tabular-nums">{Math.round(results.netProfit25).toLocaleString()} đ</td>
+                          </tr>
+                          <tr><td><span className="font-bold text-emerald-700">IRR (Lợi suất dự kiến)</span></td><td className="font-black text-emerald-700 tabular-nums">{results.irr.toFixed(1)}%/năm</td></tr>
                         </tbody>
                       </table>
                     </div>
@@ -2264,8 +2414,13 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                         <span className="text-[12px] font-bold text-slate-800">Tăng trưởng lợi nhuận tích lũy (25 năm)</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-[10px] font-semibold">
+                        {hasBattery && includeBatteryReplacement && results.batteryLifecycle.replacementCount25y > 0 && (
+                          <span className="bg-purple-50 text-purple-800 px-2 py-0.5 rounded-md border border-purple-200 tabular-nums">
+                            Thay pin: Năm {results.batteryLifecycle.replacementYears.join(', ')} (-{Math.round(results.totalBatteryReplacementCost25 / 1e6).toLocaleString('vi-VN')} tr)
+                          </span>
+                        )}
                         {results.totalInvestment > 0 && results.exactPaybackYear !== null && (
-                          <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-200">
+                          <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-200 tabular-nums">
                             Hòa vốn thực tế: ~{results.exactPaybackYear.toFixed(1)} năm
                           </span>
                         )}
@@ -2291,6 +2446,18 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                           <span className="w-3 border-t border-dashed border-slate-500 inline-block"></span>
                           <span>Mốc hòa vốn (0 đ)</span>
                         </div>
+                        {hasBattery && includeBatteryReplacement && results.totalBatteryReplacementCost25 > 0 && (
+                          <>
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-full bg-purple-600 inline-block"></span>
+                              <span>Năm thay pin</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-3 border-t border-dashed border-purple-500 inline-block"></span>
+                              <span>Chưa trừ thay pin</span>
+                            </div>
+                          </>
+                        )}
                       </div>
                       <div className="text-slate-500">
                         Suy giảm: <strong className="text-slate-700">{degradation}%/năm</strong> · Tăng giá điện: <strong className="text-slate-700">{priceIncrease}%/năm</strong>
