@@ -4,7 +4,7 @@ import {
   Send, Printer, MapPin, Layout, Zap, Settings, TrendingUp, 
   BarChart3, CheckCircle2, X, Cloud, Sun, CloudRain, Wind,
   MessageCircle, ChevronRight, ChevronLeft, Calculator,
-  Sparkles, AlertTriangle, Wrench, Activity, Droplets, RefreshCw, GitCompareArrows
+  Sparkles, AlertTriangle, Wrench, Activity, Droplets, RefreshCw, GitCompareArrows, Cable
 } from 'lucide-react';
 import { Chart as ChartJS, CategoryScale, LinearScale, BarElement, PointElement, LineElement, Title, Tooltip, Legend, BarController, LineController, Filler, ChartData, ChartOptions } from 'chart.js';
 import { Chart, Line } from 'react-chartjs-2';
@@ -1935,6 +1935,14 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
           >
             <Settings size={18} /> O&M Solar
           </a>
+          <a 
+          href="https://ngochieupc.ggff.net/tinh-tiet-dien-cap-solar/"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="btn bg-amber-gradient text-white"
+        >
+      <Cable size={18} /> Tính Cáp&Tủ Solar
+      </a>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6" id="solar-report-content">
