@@ -46,7 +46,7 @@ app.post("/api/ai/chat", async (req, res) => {
       : [];
 
     const chat = ai.chats.create({
-      model: "gemini-4-hydrogen",
+      model: "gemini-2.0-flash",
       history: formattedHistory,
       config: {
         systemInstruction: `Bạn là trợ lý AI của NGOCHIEUPC SOLAR, chuyên gia về năng lượng mặt trời tại Việt Nam.
@@ -82,7 +82,7 @@ app.post("/api/ai/electricity-price", async (req, res) => {
     const vatPercent = Math.round(Number(vatRate) * 100);
     const ai = getAiClient();
     const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: "gemini-2.0-flash",
       contents: `Bạn là chuyên gia tư vấn biểu giá điện EVN tại Việt Nam năm 2026.
 Dựa trên Quyết định số 2892/QĐ-BCT ngày 31/10/2026 (hiệu lực từ 01/11/2026) với giá bán lẻ điện bình quân 2.159,9037 đ/kWh (chưa VAT):
 - Sinh hoạt 5 bậc mới (chưa VAT): Bậc 1 (0-100): 1.901; Bậc 2 (101-200): 2.289; Bậc 3 (201-400): 2.894; Bậc 4 (401-700): 3.456; Bậc 5 (>700): 3.844 đ/kWh.
@@ -213,7 +213,7 @@ Hãy đánh giá kỹ:
 - Trả về JSON đúng schema yêu cầu, hoàn toàn bằng tiếng Việt, thực tế và hữu ích cho kỹ sư O&M.`;
 
     const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: "gemini-2.0-flash",
       contents: prompt,
       config: {
         systemInstruction:
