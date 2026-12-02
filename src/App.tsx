@@ -3,7 +3,7 @@ import {
   Phone, Mail, Globe, Info, Download, Image as ImageIcon, 
   Send, Printer, MapPin, Layout, Zap, Settings, TrendingUp, 
   BarChart3, CheckCircle2, X, Cloud, Sun, CloudRain, Wind,
-  MessageCircle, ChevronRight, ChevronLeft, Calculator,
+  ChevronRight, ChevronLeft, Calculator,
   Sparkles, AlertTriangle, Wrench, Activity, Droplets, RefreshCw, GitCompareArrows, Cable
 } from 'lucide-react';
 import { Chart as ChartJS, CategoryScale, LinearScale, BarElement, PointElement, LineElement, Title, Tooltip, Legend, BarController, LineController, Filler, ChartData, ChartOptions } from 'chart.js';
@@ -44,7 +44,7 @@ ChartJS.register(
 // S10/S11 (sửa 01/12/2026): đọc phản hồi AI an toàn trên bản web tĩnh.
 // GitHub Pages trả 404 dạng HTML nên res.json() ném SyntaxError trước khi res.ok
 // được xét. Đọc text rồi parse trong try; lỗi 404/body không phải JSON -> 'AI_UNAVAILABLE'.
-const AI_UNAVAILABLE_MSG = 'Máy chủ AI chưa khả dụng trên bản web tĩnh này. Tính năng AI cần chạy kèm máy chủ — liên hệ Zalo 0908923886.';
+
 async function parseAiResponse(res: Response): Promise<any> {
   const text = await res.text();
   let data: any = null;
@@ -144,13 +144,12 @@ export default function App() {
 
   const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
   const [isAiLoading, setIsAiLoading] = useState(false);
-  const [aiPriceFeedback, setAiPriceFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+
   // S11 (sửa 01/12/2026): cờ máy chủ AI không khả dụng (bản web tĩnh GitHub Pages
   // không có backend nên mọi lệnh gọi /api/ai/* đều 404). Khi cờ này bật, cả 3 nút
   // AI bị vô hiệu hoá và hiện ghi chú cố định hướng sang Zalo.
   const [aiUnavailable, setAiUnavailable] = useState(false);
-  // M14: giá AI gợi ý chờ người dùng bấm "Áp dụng" (không tự ghi đè giá đang tính).
-  const [aiSuggestedPrice, setAiSuggestedPrice] = useState<number | null>(null);
+
   // M12: dự báo bảo trì ước tính sơ bộ tại máy khi AI lỗi (không dùng AI).
   const [localForecast, setLocalForecast] = useState<null | { status: string; reasons: string[]; checklist: string[] }>(null);
   const [newsRefreshNotice, setNewsRefreshNotice] = useState<string | null>(null);
@@ -174,16 +173,10 @@ export default function App() {
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
 
-  // --- AI Chatbot State ---
-  const [isChatOpen, setIsChatOpen] = useState(false);
-  const [chatMessages, setChatMessages] = useState<{ role: 'user' | 'ai', text: string }[]>([
-    { role: 'ai', text: 'Xin chào! Tôi là trợ lý AI của NGOCHIEUPC SOLAR. Tôi có thể giúp gì cho bạn về giải pháp năng lượng mặt trời?' }
-  ]);
-  const [chatInput, setChatInput] = useState('');
-  const [isChatLoading, setIsChatLoading] = useState(false);
+
   const [isContactHidden, setIsContactHidden] = useState(false);
   const [dragStartX, setDragStartX] = useState<number | null>(null);
-  const chatEndRef = useRef<HTMLDivElement>(null);
+
 
   // --- AI Predictive Maintenance State ---
   const [envType, setEnvType] = useState<'urban' | 'industrial' | 'coastal' | 'rural'>('urban');
@@ -238,45 +231,7 @@ export default function App() {
     setDragStartX(null);
   };
 
-  const scrollToBottom = () => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  };
 
-  useEffect(() => {
-    if (isChatOpen) {
-      scrollToBottom();
-    }
-  }, [chatMessages, isChatOpen]);
-
-  const handleSendChatMessage = async () => {
-    if (!chatInput.trim() || isChatLoading) return;
-
-    const userMsg = chatInput;
-    const prevHistory = [...chatMessages];
-    setChatInput('');
-    setChatMessages(prev => [...prev, { role: 'user', text: userMsg }]);
-    setIsChatLoading(true);
-
-    try {
-      const res = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: userMsg, history: prevHistory }),
-      });
-      const data = await parseAiResponse(res);
-      setChatMessages(prev => [...prev, { role: 'ai', text: data.text || "Xin lỗi, tôi không thể trả lời lúc này." }]);
-    } catch (error) {
-      console.error("Chat AI Error:", error);
-      if (error instanceof Error && error.message === 'AI_UNAVAILABLE') {
-        setAiUnavailable(true);
-        setChatMessages(prev => [...prev, { role: 'ai', text: AI_UNAVAILABLE_MSG }]);
-      } else {
-        setChatMessages(prev => [...prev, { role: 'ai', text: 'Xin lỗi, tôi gặp chút sự cố kỹ thuật. Bạn có thể liên hệ trực tiếp với tư vấn viên qua Zalo: 0908923886 để được hỗ trợ ngay nhé!' }]);
-      }
-    } finally {
-      setIsChatLoading(false);
-    }
-  };
 
   const calcMainRef = useRef<HTMLDivElement>(null);
 
@@ -382,50 +337,6 @@ export default function App() {
     return Number(val.replace(/\D/g, ''));
   };
 
-  // --- AI Price Suggestion ---
-  const askAiForPrice = async () => {
-    setIsAiLoading(true);
-    setAiPriceFeedback(null);
-    const tabLabels = ['Sinh hoạt (5 bậc)', 'Sản xuất / Công nghiệp (3 giá)', 'Kinh doanh / Dịch vụ (3 giá)', 'Hành chính sự nghiệp'];
-    try {
-      const res = await fetch('/api/ai/electricity-price', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          customerGroup: tabLabels[priceTab] || 'Sinh hoạt (5 bậc)',
-          vatRate,
-        }),
-      });
-      const data = await parseAiResponse(res);
-      const suggested = Number(data.suggestedPrice) || 0;
-      const text = data.text || '';
-      // M14 (sửa 01/12/2026): chỉ chấp nhận giá AI gợi ý trong khoảng hợp lý
-      // 1.000–6.000 đ/kWh (đã gồm VAT); không tự ghi đè giá đang tính mà hiện
-      // gợi ý để người dùng bấm "Áp dụng". Bỏ hẳn nhánh trích số bằng regex
-      // (regex khớp cả "2892" trong "QĐ 2892" trước giá thật).
-      if (suggested >= 1000 && suggested <= 6000) {
-        setAiSuggestedPrice(suggested);
-        setAiPriceFeedback({ text: `AI đề xuất ${suggested.toLocaleString('vi-VN')} đ/kWh (đã gồm VAT). ${text}`, type: 'success' });
-      } else if (suggested > 0) {
-        setAiPriceFeedback({ text: `AI đề xuất giá ${suggested.toLocaleString('vi-VN')} đ/kWh, ngoài khoảng hợp lý (1.000–6.000 đ/kWh) nên đã giữ nguyên giá hiện tại.`, type: 'error' });
-      } else {
-        setAiPriceFeedback({ text: text || 'Đã nhận phản hồi từ AI.', type: 'success' });
-      }
-    } catch (error) {
-      console.error("AI Error:", error);
-      if (error instanceof Error && error.message === 'AI_UNAVAILABLE') {
-        setAiUnavailable(true);
-        setAiPriceFeedback({ text: AI_UNAVAILABLE_MSG, type: 'error' });
-      } else {
-        setAiPriceFeedback({
-          text: error instanceof Error ? error.message : "Không thể kết nối với AI để lấy giá điện. Vui lòng thử lại.",
-          type: 'error',
-        });
-      }
-    } finally {
-      setIsAiLoading(false);
-    }
-  };
 
   // --- Handlers ---
   // M24 (sửa 01/12/2026): tên dòng giá đang chọn, tra từ các bảng giá theo
@@ -3064,22 +2975,11 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   >
                     CỔNG EVN
                   </a>
-                  <button 
-                    type="button"
-                    onClick={askAiForPrice}
-                    disabled={isAiLoading || aiUnavailable}
-                    className="text-[9px] bg-blue-50 text-blue-600 px-2 py-1 rounded-md font-bold hover:bg-blue-100 transition-colors disabled:opacity-50 border border-blue-200"
-                  >
-                    {aiUnavailable ? "AI CHƯA KHẢ DỤNG" : isAiLoading ? "ĐANG HỎI AI..." : "HỎI AI GIÁ MỚI"}
-                  </button>
+
                 </div>
               </div>
               <div className="card-body">
-                {aiUnavailable && (
-                  <div className="mb-3 p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-[11px] text-amber-800 font-semibold">
-                    Tính năng AI cần máy chủ — liên hệ Zalo 0908923886.
-                  </div>
-                )}
+
                 {/* VAT Selector */}
                 <div className="flex items-center justify-between gap-2 mb-3 bg-slate-50 px-2.5 py-2 rounded-xl border border-slate-200">
                   <span className="text-[10px] font-black text-slate-600 uppercase tracking-wide">Thuế suất VAT:</span>
@@ -3101,17 +3001,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
                   </div>
                 </div>
 
-                {aiPriceFeedback && (
-                  <div className={`mb-3 p-2.5 rounded-xl border text-[11px] flex items-start justify-between gap-2 ${aiPriceFeedback.type === 'success' ? 'bg-blue-50 border-blue-200 text-blue-900' : 'bg-red-50 border-red-200 text-red-800'}`}>
-                    <span className="leading-snug"><strong>{aiPriceFeedback.type === 'error' ? 'Lỗi:' : 'AI Gợi ý:'}</strong> {aiPriceFeedback.text}</span>
-                    {aiPriceFeedback.type === 'success' && aiSuggestedPrice !== null && (
-                      <button type="button" onClick={() => { setSelectedBasePrice(null); setElecPrice(aiSuggestedPrice); setAiPriceFeedback({ text: `Đã áp dụng giá ${aiSuggestedPrice.toLocaleString('vi-VN')} đ/kWh.`, type: 'success' }); setAiSuggestedPrice(null); }} className="flex-shrink-0 px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-black hover:bg-emerald-700 whitespace-nowrap">Áp dụng giá này</button>
-                    )}
-                    <button type="button" onClick={() => { setAiPriceFeedback(null); setAiSuggestedPrice(null); }} className="flex-shrink-0 opacity-70 hover:opacity-100">
-                      <X size={13} />
-                    </button>
-                  </div>
-                )}
+
 
                 <div className="flex gap-1 mb-4 p-1 bg-slate-100 rounded-xl border border-slate-200">
                   {['Sinh hoạt', 'SX/CN', 'Kinh doanh', 'HCSN'].map((tab, idx) => (
@@ -3466,84 +3356,7 @@ NGOCHIEUPC SOLAR | ĐT/Zalo: 0908.923.886 | https://www.facebook.com/ngochieupc/
         </a>
       </div>
 
-      {/* AI Chatbot */}
-      <div className="ai-chat-container">
-        {!isChatOpen && (
-          <button 
-            className="ai-chat-btn"
-            onClick={() => setIsChatOpen(true)}
-            title="Chat với AI"
-          >
-            <MessageCircle size={28} />
-          </button>
-        )}
 
-        {isChatOpen && (
-          <div className="ai-chat-window animate-in zoom-in-50 duration-300">
-            <div className="ai-chat-header">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 bg-white-20 rounded-lg flex items-center justify-center">
-                  <Zap size={18} />
-                </div>
-                <div>
-                  <div className="text-xs font-black uppercase tracking-wider">AI Assistant</div>
-                  <div className="text-[9px] opacity-80">NGOCHIEUPC SOLAR Expert</div>
-                </div>
-              </div>
-              <button onClick={() => setIsChatOpen(false)} className="hover:bg-white-20 p-1 rounded-lg transition-colors">
-                <X size={20} />
-              </button>
-            </div>
-
-            <div className="ai-chat-body">
-              {aiUnavailable && (
-                <div className="ai-msg ai-msg-bot">Tính năng AI cần máy chủ nên tạm thời không trả lời được. Bạn có thể chat với tư vấn viên qua Zalo bên dưới nhé!</div>
-              )}
-              {chatMessages.map((msg, i) => (
-                <div key={i} className={`ai-msg ${msg.role === 'user' ? 'ai-msg-user' : 'ai-msg-bot'}`}>
-                  {msg.text}
-                </div>
-              ))}
-              {isChatLoading && (
-                <div className="ai-msg ai-msg-bot flex gap-1 items-center">
-                  <div className="w-1.5 h-1.5 bg-slate-400 rounded-full animate-bounce"></div>
-                  <div className="w-1.5 h-1.5 bg-slate-400 rounded-full animate-bounce [animation-delay:0.2s]"></div>
-                  <div className="w-1.5 h-1.5 bg-slate-400 rounded-full animate-bounce [animation-delay:0.4s]"></div>
-                </div>
-              )}
-              <div ref={chatEndRef} />
-            </div>
-
-            <div className="p-2 bg-emerald-50 border-t border-emerald-100">
-              <button 
-                onClick={() => window.open('https://zalo.me/0908923886', '_blank')}
-                className="w-full flex items-center justify-center gap-2 py-2 bg-white border border-emerald-200 rounded-xl text-[11px] font-bold text-emerald-700 hover:bg-emerald-100 transition-colors shadow-sm"
-              >
-                <Phone size={14} /> CHAT VỚI TƯ VẤN VIÊN (ZALO)
-              </button>
-            </div>
-
-            <div className="ai-chat-footer">
-              <input 
-                type="text" 
-                placeholder={aiUnavailable ? "Tính năng AI cần máy chủ — liên hệ Zalo 0908923886" : "Nhập câu hỏi của bạn..."}
-                disabled={aiUnavailable}
-                className="flex-1 bg-slate-100 border-none rounded-xl px-4 py-2 text-xs focus:ring-2 focus:ring-emerald-500 outline-none"
-                value={chatInput}
-                onChange={e => setChatInput(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && handleSendChatMessage()}
-              />
-              <button 
-                onClick={handleSendChatMessage}
-                disabled={isChatLoading || aiUnavailable || !chatInput.trim()}
-                className="w-10 h-10 bg-emerald-600 text-white rounded-xl flex items-center justify-center hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                <Send size={18} />
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
 
       {/* Back to Top */}
       <button 
